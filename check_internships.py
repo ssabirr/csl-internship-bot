@@ -173,6 +173,26 @@ def bootstrap_posted_keys(source_listings):
     )
 
 
+def select_backfill(source_listings, count, now=None):
+    """The `count` newest postable listings, one per distinct job.
+
+    Drawn from the same rules as a normal run (recent, open, valid), so
+    leaving these unseeded at bootstrap is enough for them to be posted --
+    and retried on the next run if posting fails partway.
+    """
+    chosen = []
+    seen_keys = set()
+    for listing in reversed(find_new_listings(source_listings, [], now=now)):
+        if len(chosen) >= count:
+            break
+        key = dedup_key(listing)
+        if key in seen_keys or validate_listing(listing) is not None:
+            continue
+        seen_keys.add(key)
+        chosen.append(listing)
+    return chosen
+
+
 def format_embed(listing):
     locations = listing.get("locations") or []
     if not isinstance(locations, list):
@@ -261,6 +281,9 @@ def save_state(path, state):
 DESTINATIONS = [
     {"name": "gsu", "type": "bot", "channel_id": "1291082188812582974"},
     {"name": "icna", "type": "bot", "channel_id": "1557562463753343086"},
+    # "backfill": on this destination's first run only, post this many of the
+    # newest listings instead of starting with an empty channel.
+    {"name": "hub", "type": "bot", "channel_id": "1587495357842202776", "backfill": 30},
 ]
 
 
@@ -341,12 +364,20 @@ def process_destination(name, destination, source_listings, state, save_callback
         if not sources_complete:
             print(f"[{name}] Deferring bootstrap: not all sources fetched successfully this run.")
             return True
-        seeded_ids = bootstrap_posted_ids(source_listings)
-        seeded_keys = bootstrap_posted_keys(source_listings)
+        backfill = select_backfill(source_listings, destination.get("backfill", 0), now=now)
+        backfill_ids = {listing["id"] for listing in backfill}
+        backfill_keys = {dedup_key(listing) for listing in backfill}
+        seeded_ids = [i for i in bootstrap_posted_ids(source_listings) if i not in backfill_ids]
+        seeded_keys = [k for k in bootstrap_posted_keys(source_listings) if k not in backfill_keys]
         state["destinations"][name] = {"ids": seeded_ids, "keys": seeded_keys}
         save_callback()
-        print(f"[{name}] Bootstrap: seeded {len(seeded_ids)} active listing IDs, posted nothing.")
-        return True
+        if not backfill:
+            print(f"[{name}] Bootstrap: seeded {len(seeded_ids)} active listing IDs, posted nothing.")
+            return True
+        print(
+            f"[{name}] Bootstrap: seeded {len(seeded_ids)} active listing IDs; "
+            f"posting the {len(backfill)} newest."
+        )
 
     dest_state = state["destinations"][name]
     new_listings = find_new_listings(source_listings, dest_state["ids"], dest_state["keys"], now=now)
