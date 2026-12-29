@@ -2,6 +2,7 @@ name: Check for new internships
 
 on:
   schedule:
+    # Backup for the timer job below, which normally starts the next run.
     # Hourly, but off minute 0: that's GitHub's busiest moment, when scheduled
     # runs are most likely to be delayed or dropped.
     - cron: "17 * * * *"
@@ -10,14 +11,14 @@ on:
 permissions:
   contents: write
 
-# Overlapping runs (e.g. a manual dispatch during the scheduled run) must queue,
-# never race each other against the same posted.json.
-concurrency:
-  group: check-internships
-  cancel-in-progress: false
-
 jobs:
   check:
+    # Overlapping runs (e.g. a manual dispatch during the scheduled run) must
+    # queue, never race each other against the same posted.json. On this job
+    # only: the timer job below must not hold up other runs while it waits.
+    concurrency:
+      group: check-internships
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 65
     steps:
@@ -49,3 +50,26 @@ jobs:
       - name: Commit updated posted.json
         if: always()
         run: bash save_state.sh
+
+  # GitHub's schedule only fires every ~7 hours in practice, so each run starts
+  # the next one itself. The hour's wait is the "hourly-timer" environment's
+  # wait timer (Settings > Environments); no runner is in use while it waits.
+  start-next-run:
+    needs: check
+    # After failures too, but not if this run was replaced in the queue.
+    if: always() && needs.check.result != 'cancelled' && github.ref == 'refs/heads/master'
+    environment: hourly-timer
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+      - run: bash start_next_run.sh

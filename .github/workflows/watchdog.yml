@@ -1,0 +1,29 @@
+name: Alert if the bot goes quiet
+
+on:
+  schedule:
+    - cron: "43 */2 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  actions: write
+  contents: read
+  issues: write
+
+concurrency:
+  group: watchdog
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      BRANCH: master
+      MAX_QUIET_HOURS: "12"
+      TITLE: "The internship bot needs attention"
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash watchdog.sh
