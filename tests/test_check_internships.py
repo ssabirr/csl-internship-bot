@@ -505,7 +505,7 @@ def test_main_continues_other_destinations_if_one_raises_unexpectedly(monkeypatc
 
     calls = []
 
-    def fake_process_destination(name, destination, source_listings, state, save_callback, now=None, sources_complete=True):
+    def fake_process_destination(name, destination, source_listings, state, save_callback, **kwargs):
         calls.append(name)
         if name == "bad":
             raise RuntimeError("boom")
@@ -625,7 +625,7 @@ def test_state_is_saved_after_every_message(monkeypatch):
     now, listings, sent, state = _setup(monkeypatch, 25, [])
     saved = []
     _run_gsu(listings, state, now, lambda: saved.append(len(state["destinations"]["gsu"]["seen"])))
-    assert saved == [20, 40, 50]
+    assert saved == [30, 60, 75]  # id, dedup key and job key for each listing
 
 
 def test_wait_cap_is_shared_by_all_messages_to_a_server(monkeypatch, sleeps):
@@ -775,3 +775,111 @@ def test_source_fetch_is_retried_after_a_brief_outage(monkeypatch, sleeps):
     monkeypatch.setattr("check_internships.requests.get", fake_get)
     assert ci.fetch_all_sources([("s", "http://s")]) == ([{"id": "a"}], [])
     assert sleeps == [2]
+
+
+# --- the same job in both sources --------------------------------------------
+
+
+def _pair(now, n=1):
+    """One job as each source lists it, and the resolved short link."""
+    direct = _distinct_listing(n, now)
+    direct.update(category="Software", title="Intern - Data", url=f"https://jobs.co/apply/12345{n}?utm_source=S")
+    short = {**direct, "id": f"short{n}", "title": "Intern, Data", "url": f"https://go.vansh.nyc/x{n}"}
+    del short["category"]
+    return direct, short, {f"short{n}": f"https://www.jobs.co/apply/12345{n}?ref=v"}
+
+
+def _post_all(monkeypatch, listings, state, now, resolved, errors=()):
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "fake")
+    sent = _post_failing_with(monkeypatch, list(errors))
+    ok = process_destination("gsu", BOT, listings, state, lambda: None, now=now, resolved=resolved)
+    return ok, "".join(e["description"] + e.get("url", "") for batch in sent for e in batch)
+
+
+def test_job_in_both_sources_is_posted_once_with_the_detailed_copy(monkeypatch):
+    now = int(time.time())
+    direct, short, resolved = _pair(now)
+    state = {"destinations": {"gsu": {"seen": set()}}}
+    ok, text = _post_all(monkeypatch, [short, direct], state, now, resolved)
+    assert ok and "Software" in text and "www.jobs.co" not in text
+    assert listing_fingerprints(short) | listing_fingerprints(direct) <= state["destinations"]["gsu"]["seen"]
+
+
+@pytest.mark.parametrize("first", ["direct", "short"])
+def test_job_arriving_later_from_the_other_source_is_not_reposted(monkeypatch, first):
+    now = int(time.time())
+    direct, short, resolved = _pair(now)
+    early = direct if first == "direct" else short
+    state = {"destinations": {"gsu": {"seen": set()}}}
+    assert _post_all(monkeypatch, [early], state, now, resolved)[1]
+    # The first copy may even be gone from its source, and its link unresolved.
+    later = short if early is direct else direct
+    assert _post_all(monkeypatch, [later], state, now, resolved if later is short else {}) == (True, "")
+
+
+def test_job_posted_before_this_feature_is_recognised_from_its_source(monkeypatch):
+    now = int(time.time())
+    direct, short, resolved = _pair(now)
+    state = {"destinations": {"gsu": {"seen": listing_fingerprints(direct)}}}
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved) == (True, "")
+
+
+def test_both_copies_are_retried_if_posting_fails(monkeypatch):
+    now = int(time.time())
+    direct, short, resolved = _pair(now)
+    state = {"destinations": {"gsu": {"seen": set()}}}
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved, [_http_error(403)]) == (False, "")
+    assert state["destinations"]["gsu"]["seen"] == set()
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved)[1]
+
+
+def test_backfill_of_a_job_in_both_sources_survives_a_failed_first_run(monkeypatch):
+    now = int(time.time())
+    direct, short, resolved = _pair(now)
+    monkeypatch.setitem(BOT, "backfill", 1)
+    state = {"destinations": {}}
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved, [_http_error(403)]) == (False, "")
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved)[1]
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved) == (True, "")
+
+
+def test_unresolved_short_link_is_still_posted(monkeypatch):
+    now = int(time.time())
+    _, short, _ = _pair(now)
+    state = {"destinations": {"gsu": {"seen": set()}}}
+    assert "https://go.vansh.nyc/x1" in _post_all(monkeypatch, [short], state, now, {})[1]
+
+
+# --- grouped messages --------------------------------------------------------
+
+
+def _same_company(now, count):
+    listings = [_distinct_listing(n, now) for n in range(1, count + 1)]
+    for n, listing in enumerate(listings):
+        listing.update(company_name="Acme", title=f"Role {n}")
+    return listings
+
+
+def test_one_bad_listing_inside_a_single_group_drops_only_itself(monkeypatch):
+    now, _, _, state = _setup(monkeypatch, 0, [])
+    listings = _same_company(now, 5)
+    posted = []
+
+    def reject_job_3(dest, auth, embeds):
+        text = json.dumps(embeds)
+        if "job/3" in text:
+            raise _http_error(400)
+        posted.extend(n for n in range(1, 6) if f"job/{n}" in text)
+
+    monkeypatch.setattr("check_internships.post_embeds", reject_job_3)
+    assert _run_gsu(listings, state, now) is False
+    assert sorted(posted) == [1, 2, 4, 5]
+
+
+def test_every_listing_in_a_group_is_marked_seen(monkeypatch):
+    now, _, sent, state = _setup(monkeypatch, 0, [])
+    listings = _same_company(now, 5)
+    assert _run_gsu(listings, state, now) is True
+    assert len(sent) == 1 and len(sent[0]) == 1
+    for listing in listings:
+        assert listing_fingerprints(listing) <= state["destinations"]["gsu"]["seen"]

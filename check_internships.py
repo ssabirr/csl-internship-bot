@@ -6,6 +6,7 @@ import sys
 import time
 import requests
 
+from job_match import is_short_link, job_key, resolve_short_links
 from post_format import format_embed, group_listings, pack_messages
 
 SOURCES = [
@@ -94,6 +95,8 @@ def validate_listing(listing):
         return "field 'title' is not a string"
     if not isinstance(listing.get("url"), str):
         return "field 'url' is not a string"
+    if not listing["url"].strip().lower().startswith(("http://", "https://")):
+        return "field 'url' is not a web address"
     return None
 
 
@@ -157,6 +160,32 @@ def find_new_listings(source_listings, seen, now=None):
     ]
     new.sort(key=_sort_key)
     return new
+
+
+def drop_known_jobs(listings, source_listings, seen, resolved):
+    """Remove listings whose job this destination already has under another id.
+
+    Returns (unique, repeats). When both sources bring a new job in the same
+    run, the copy with more detail is kept. Each repeat is (listing, kept):
+    `kept` is the copy about to be posted, or None if it was posted before.
+    """
+    posted_keys = {
+        job_key(listing, resolved)
+        for listing in source_listings
+        if fingerprint(listing.get("id")) in seen
+    }
+    kept = {}
+    repeats = []
+    for listing in sorted(listings, key=lambda item: not item.get("category")):
+        key = job_key(listing, resolved)
+        if key in posted_keys or fingerprint(key) in seen:
+            repeats.append((listing, None))
+        elif key in kept:
+            repeats.append((listing, kept[key]))
+        else:
+            kept[key] = listing
+    kept_ids = {id(listing) for listing in kept.values()}
+    return [listing for listing in listings if id(listing) in kept_ids], repeats
 
 
 def bootstrap_seen(source_listings):
@@ -398,7 +427,7 @@ def post_with_retry(name, destination, auth, embeds, budget):
             time.sleep(wait)
 
 
-def process_destination(name, destination, source_listings, state, save_callback, now=None, sources_complete=True):
+def process_destination(name, destination, source_listings, state, save_callback, now=None, sources_complete=True, resolved=None):
     """Processes one destination's share of a run.
 
     `state` is the full {"destinations": {...}} tree; this destination's
@@ -421,6 +450,7 @@ def process_destination(name, destination, source_listings, state, save_callback
     loads -- bootstrap retries automatically on a future run once all
     sources succeed.
     """
+    resolved = resolved or {}
     auth = _resolve_auth(destination)
     if auth is None:
         print(f"[{name}] Missing required secret; skipping this destination.", file=sys.stderr)
@@ -432,8 +462,12 @@ def process_destination(name, destination, source_listings, state, save_callback
             return True
         backfill = select_backfill(source_listings, destination.get("backfill", 0), now=now)
         seen = bootstrap_seen(source_listings)
-        for listing in backfill:
-            seen -= listing_fingerprints(listing)
+        # Also leave the other source's copy of each chosen job unmarked, or
+        # the chosen one would look already posted.
+        backfill_keys = {job_key(listing, resolved) for listing in backfill}
+        for listing in source_listings:
+            if job_key(listing, resolved) in backfill_keys:
+                seen -= listing_fingerprints(listing)
         state["destinations"][name] = {"seen": seen}
         save_callback()
         if not backfill:
@@ -488,6 +522,22 @@ def process_destination(name, destination, source_listings, state, save_callback
             dest_state["seen"] |= listing_fingerprints(listing)
         save_callback()
 
+    postable, repeats = drop_known_jobs(postable, source_listings, dest_state["seen"], resolved)
+    marks = {
+        id(listing): listing_fingerprints(listing) | {fingerprint(job_key(listing, resolved))}
+        for listing in postable
+    }
+    already_posted = set()
+    for listing, kept in repeats:
+        # A repeat of a job still waiting to go out is marked along with it.
+        (already_posted if kept is None else marks[id(kept)]).update(listing_fingerprints(listing))
+    if already_posted:
+        dest_state["seen"] |= already_posted
+        save_callback()
+    # Link straight to the employer instead of through the short link.
+    marks_by_id = {listing["id"]: marks[id(listing)] for listing in postable}
+    postable = [{**listing, "url": resolved.get(listing["id"], listing["url"])} for listing in postable]
+
     posted_count = 0
     dropped_count = 0
     had_client_error = False
@@ -504,7 +554,7 @@ def process_destination(name, destination, source_listings, state, save_callback
         first = False
         listings = [listing for group in batch for listing in group]
         batch_ids = [listing["id"] for listing in listings]
-        batch_seen = set().union(*(listing_fingerprints(listing) for listing in listings))
+        batch_seen = set().union(*(marks_by_id[listing["id"]] for listing in listings))
         try:
             embeds = [format_embed(group) for group in batch]
             post_with_retry(name, destination, auth, embeds, budget)
@@ -542,10 +592,23 @@ def process_destination(name, destination, source_listings, state, save_callback
 
     print(
         f"[{name}] Posted {posted_count} new listing(s); "
-        f"skipped {len(skipped)} invalid; dropped {dropped_count} rejected."
+        f"skipped {len(skipped)} invalid; dropped {dropped_count} rejected; "
+        f"left out {len(repeats)} already listed by the other source."
     )
 
     return not had_client_error
+
+
+def short_links_needed(source_listings, state):
+    """Short-linked listings that at least one server is about to handle."""
+    seen_everywhere = set.intersection(
+        *(state["destinations"].get(d["name"], {"seen": set()})["seen"] for d in DESTINATIONS)
+    )
+    return [
+        listing
+        for listing in find_new_listings(source_listings, seen_everywhere)
+        if is_short_link(listing) and validate_listing(listing) is None
+    ]
 
 
 def main():
@@ -565,12 +628,25 @@ def main():
 
     sources_complete = not failed_sources
 
+    try:
+        resolved = resolve_short_links(short_links_needed(source_listings, state))
+    except Exception as exc:
+        # Matching jobs across sources is a nicety; posting must go on without.
+        print(f"Could not resolve short links: {type(exc).__name__}", file=sys.stderr)
+        resolved = {}
+
     all_ok = True
     for destination in DESTINATIONS:
         name = destination["name"]
         try:
             ok = process_destination(
-                name, destination, source_listings, state, save_callback, sources_complete=sources_complete
+                name,
+                destination,
+                source_listings,
+                state,
+                save_callback,
+                sources_complete=sources_complete,
+                resolved=resolved,
             )
         except Exception as exc:
             # Never let one destination's unexpected failure stop the others

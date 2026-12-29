@@ -42,7 +42,7 @@ def test_company_with_three_roles_shares_one_post_but_two_roles_do_not():
     groups = group_listings([job(1, title="A"), job(2, title="B"), job(3, title="C")])
     assert ids(groups) == [["id1", "id2", "id3"]]
     embed = format_embed(groups[0])
-    assert embed["title"] == "Acme · 3 new internships"
+    assert embed["title"] == "Acme · 3 new roles"
     assert all(f"[{t}](https://example.com/{n})" in embed["description"] for n, t in enumerate("ABC", 1))
 
 
@@ -105,7 +105,39 @@ def test_links_survive_brackets_spaces_and_parentheses():
     assert "[X (Y)](https://e.com/a%20b%281%29)" in format_embed(listings)["description"]
 
 
-def test_many_locations_are_summarised():
+def test_all_locations_are_shown_with_georgia_first():
     embed = format_embed([job(1, locations=[f"City {n}" for n in range(52)] + ["Atlanta, GA"])])
-    assert "Atlanta, GA · City 0" in embed["description"] and "+47 more" in embed["description"]
+    assert "Atlanta, GA · City 0" in embed["description"]
+    assert all(f"City {n}" in embed["description"] for n in range(52))
     assert len(embed["description"]) < DESCRIPTION_MAX_LEN
+
+
+def test_details_that_differ_are_shown_on_their_own_link():
+    listings = [
+        job(1, category="Quant", terms=["Summer 2027"], degrees=["PhD"]),
+        job(2, category="Quant", terms=["Summer 2027"], degrees=["Master's"]),
+        job(3),
+    ]
+    description = format_embed(listings)["description"]
+    assert "📈 Quant · Summer 2027\n" in description
+    assert (
+        "[Austin, TX](https://example.com/1) (PhD) · [Austin, TX #2](https://example.com/2) (Master's)"
+        " · [Austin, TX #3](https://example.com/3)" in description
+    )
+
+
+def test_group_uses_its_newest_date_and_most_common_color():
+    listings = [job(1, category="Hardware"), job(50, category="Software Engineering"), job(9, category="Software")]
+    embed = format_embed(listings)
+    assert embed["color"] == FIELDS["software"][2]
+    assert embed["timestamp"] == format_embed([listings[1]])["timestamp"]
+
+
+def test_markdown_in_labels_is_escaped_and_emoji_count_double():
+    listings = [job(n, title=t) for n, t in enumerate(["C_D*", "B", "E"])]
+    assert "[C\\_D\\*](" in format_embed(listings)["description"]
+    assert _discord_length({"title": "💻", "description": "a"}) == 3
+
+
+def test_season_is_shown_when_there_are_no_terms():
+    assert "Summer\n" in format_embed([job(1, season="Summer")])["description"]

@@ -20,7 +20,8 @@ SPLIT_ABOVE_CHARS = 3500
 
 # A company needs this many different roles in one run to share one post.
 COMPANY_POST_MIN_ROLES = 3
-MAX_LOCATIONS_SHOWN = 6
+# Only a safety net: no real listing comes close.
+MAX_LOCATION_CHARS = 2000
 
 MARKDOWN_SPECIAL_CHARS = "*_~`|>[]()"
 
@@ -78,9 +79,7 @@ def _is_local(location):
 def _locations(listing):
     """Locations as one line, Georgia and remote first."""
     locations = sorted(_strings(listing.get("locations")), key=lambda loc: not _is_local(loc))
-    shown = [truncate(loc, 80) for loc in locations[:MAX_LOCATIONS_SHOWN]]
-    extra = len(locations) - len(shown)
-    return " · ".join(shown) + (f" +{extra} more" if extra else "")
+    return truncate(" · ".join(truncate(loc, 80) for loc in locations), MAX_LOCATION_CHARS)
 
 
 def _badges(listings):
@@ -104,19 +103,26 @@ def _color(listings):
     return max(colors, key=colors.count) if colors else DEFAULT_COLOR
 
 
+def _detail_list(listing):
+    """e.g. ["💻 Software", "Summer 2027", "Bachelor's"], without unknowns."""
+    field = _field(listing)
+    parts = [f"{field[1]} {field[0]}"] if field else []
+    # vanshb03 has no terms, only a season such as "Summer".
+    terms = _strings(listing.get("terms")) or _strings([listing.get("season")])
+    for value in (*terms, *_strings(listing.get("degrees"))):
+        if value not in ("N/A", "Incomplete"):
+            parts.append(escape_markdown(truncate(value, 40)))
+    return list(dict.fromkeys(parts))
+
+
+def _shared_details(listings):
+    """Details true of every listing that states any."""
+    stated = [parts for parts in map(_detail_list, listings) if parts]
+    return [part for part in stated[0] if all(part in other for other in stated)] if stated else []
+
+
 def _details(listings):
-    """e.g. "💻 Software · Summer 2027 · Bachelor's", leaving out unknowns."""
-    parts = []
-    for listing in listings:
-        field = _field(listing)
-        if field:
-            parts.append(f"{field[1]} {field[0]}")
-    for key in ("terms", "degrees"):
-        for listing in listings:
-            for value in _strings(listing.get(key)):
-                if value not in ("N/A", "Incomplete"):
-                    parts.append(escape_markdown(truncate(value, 40)))
-    return " · ".join(dict.fromkeys(parts))
+    return " · ".join(_shared_details(listings))
 
 
 def _company(listing):
@@ -139,7 +145,18 @@ def _join_lines(lines):
 
 
 def _location_links(listings):
-    return " · ".join(_link(_locations(item) or "Apply", item.get("url", "")) for item in listings)
+    """One link per opening, with any details the others don't share."""
+    shared = _shared_details(listings)
+    used = {}
+    links = []
+    for listing in listings:
+        label = _locations(listing) or "Apply"
+        used[label] = used.get(label, 0) + 1
+        if used[label] > 1:
+            label = f"{label} #{used[label]}"
+        own = [part for part in _detail_list(listing) if part not in shared]
+        links.append(_link(label, listing.get("url", "")) + (f" ({', '.join(own)})" if own else ""))
+    return " · ".join(links)
 
 
 def _role_block(role):
@@ -162,7 +179,7 @@ def format_embed(listings):
     embed = {}
 
     if len(roles) > 1:
-        title = truncate(f"{_company(first)} · {len(listings)} new internships", TITLE_MAX_LEN)
+        title = truncate(f"{_company(first)} · {len(roles)} new roles", TITLE_MAX_LEN)
         description = "\n\n".join(_role_block(role) for role in roles)
     else:
         if len(listings) == 1:
@@ -170,7 +187,7 @@ def format_embed(listings):
             where = escape_markdown(_locations(first))
             apply = f"**{_link('Apply here', first.get('url', ''))}**"
         else:
-            where = f"{len(listings)} openings"
+            where = ""
             apply = f"**Apply:** {_location_links(listings)}"
         description = _join_lines(
             [company, where, " · ".join(_badges(listings)), _details(listings), apply]

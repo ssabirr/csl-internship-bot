@@ -9,7 +9,8 @@ PantherWatch finds new internships and posts them to Discord. It runs on GitHub 
 - Checks for new internships about once an hour.
 - Posts jobs listed in the last 5 days, in every field, with no daily limit.
 - Combines similar jobs into one post, and keeps every application link.
-- Remembers what it has posted, separately for each server, so it doesn't post the same listing twice.
+- Recognises when both sources list the same job, and posts it once.
+- Remembers what it has posted, separately for each server, to avoid repeats.
 
 ## How to read a listing
 
@@ -41,13 +42,14 @@ A grouped post uses the color of its most common field.
 ### Three kinds of posts
 
 1. **One job.** The title and **Apply here** both open the application.
-2. **One role, several openings.** Shows, for example, "4 openings". Each location is its own link. **Apply** appears if no location was given.
-3. **One company, several roles.** Used when a company has 3 or more different roles in the same check. Titled, for example, "Progress Rail · 5 new internships". Click a role, or a location under it.
+2. **One role, several openings.** Each location is its own link. A number such as "Austin, TX #2" means a second opening in the same place. If openings differ, the difference is in brackets after the link, such as "(PhD)".
+3. **One company, several roles.** Used when a company has 3 or more different roles in the same check. Titled, for example, "Progress Rail · 4 new roles". Click a role, or a location under it.
 
 ### Good to know
 
 - The newest post in each check is at the bottom.
-- Missing details mean the source didn't provide them. Only one of the two sources gives field, term and degree.
+- Missing details mean the source didn't provide them. Only one of the two sources gives field and degree.
+- A repeat can still slip through now and then, for example if a company posts the same job at two addresses.
 - Jobs can close after they are posted. The company's page is always the final word.
 - The bot does not check listings itself. Never pay to apply, and be careful with any page that asks for bank details.
 
@@ -56,7 +58,7 @@ A grouped post uses the color of its most common field.
 | Source | Details given |
 |---|---|
 | [SimplifyJobs/Summer2027-Internships](https://github.com/SimplifyJobs/Summer2027-Internships) | Company, title, link, locations, date, field, term, degree |
-| [vanshb03/Summer2027-Internships](https://github.com/vanshb03/Summer2027-Internships) | Company, title, link, locations, date |
+| [vanshb03/Summer2027-Internships](https://github.com/vanshb03/Summer2027-Internships) | Company, title, link, locations, date, season |
 
 ## Where it posts
 
@@ -70,10 +72,11 @@ A grouped post uses the color of its most common field.
 
 1. GitHub Actions starts `check_internships.py`.
 2. It downloads both sources and keeps open jobs from the last 5 days that a server hasn't had yet.
-3. `post_format.py` groups them and builds the posts.
-4. It posts to each server, oldest first. A problem in one server doesn't stop the others.
-5. `save_state.sh` saves `posted.json`, the bot's memory, back to GitHub.
-6. A 60-minute timer starts, then the next run begins.
+3. `job_match.py` removes jobs already posted from the other source.
+4. `post_format.py` groups the rest and builds the posts.
+5. It posts to each server, oldest first. A problem in one server doesn't stop the others.
+6. `save_state.sh` saves `posted.json`, the bot's memory, back to GitHub.
+7. A 60-minute timer starts, then the next run begins.
 
 ### If something goes wrong
 
@@ -91,6 +94,7 @@ A grouped post uses the color of its most common field.
 | File | Purpose |
 |---|---|
 | `check_internships.py` | Finds new jobs and posts them |
+| `job_match.py` | Recognises the same job in both sources |
 | `post_format.py` | Grouping and appearance |
 | `posted.json` | Memory of what was posted. Don't edit it by hand. |
 | `save_state.sh` | Saves the memory to GitHub |
