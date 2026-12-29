@@ -81,8 +81,11 @@ def _greenhouse_id(host, path, query):
     return number if re.fullmatch(r"\d{5,}", number) else ""
 
 
-def job_key(listing, resolved=None):
+def job_key(listing, resolved=None, address_only=False):
     """The same text for the same job, whichever source it came from.
+
+    `address_only` gives the form used before Greenhouse numbers were
+    recognised, so jobs posted back then still match.
 
     Never raises: one odd listing must not stop the others from posting.
     """
@@ -93,7 +96,7 @@ def job_key(listing, resolved=None):
         query = sorted((k, v) for k, v in parse_qsl(parts.query) if not TRACKING_PARAM.match(k))
         host = (parts.hostname or "").lower().removeprefix("www.")
         greenhouse_id = _greenhouse_id(host, parts.path, dict(query))
-        if greenhouse_id:
+        if greenhouse_id and not address_only:
             return f"job|greenhouse|{greenhouse_id}"
         query = urlencode(query, errors="surrogatepass")
     except ValueError:

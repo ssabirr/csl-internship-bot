@@ -944,3 +944,28 @@ def test_run_survives_a_crash_while_resolving_links(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as result:
         ci.main()
     assert result.value.code == 0 and called == ["gsu", "icna", "hub"]
+
+
+# --- Greenhouse as an extra source -------------------------------------------
+
+
+def test_main_posts_greenhouse_jobs_with_the_main_sources(monkeypatch, tmp_path):
+    import check_internships as ci
+
+    received = []
+    monkeypatch.setattr(ci, "STATE_PATH", str(tmp_path / "posted.json"))
+    monkeypatch.setattr(ci, "fetch_all_sources", lambda sources: ([_listing("a")], []))
+    monkeypatch.setattr(ci, "fetch_greenhouse", lambda listings: [_listing("greenhouse-1")])
+    monkeypatch.setattr(ci, "process_destination", lambda name, dest, src, *a, **k: received.append(src) or True)
+    with pytest.raises(SystemExit):
+        ci.main()
+    assert [[item["id"] for item in src] for src in received] == [["a", "greenhouse-1"]] * 3
+
+
+def test_greenhouse_job_posted_under_the_old_key_is_not_reposted(monkeypatch):
+    now = int(time.time())
+    job = _distinct_listing(1, now)
+    job["url"] = "https://job-boards.greenhouse.io/acme/jobs/1234567"
+    old = "job|job-boards.greenhouse.io/acme/jobs/1234567?#"
+    state = {"destinations": {"gsu": {"seen": {fingerprint(old)}}}}
+    assert _post_all(monkeypatch, [job], state, now, {}) == (True, "")

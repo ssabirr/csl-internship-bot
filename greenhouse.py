@@ -36,11 +36,25 @@ MAX_REFUSALS = 3
 MAX_SECONDS = 150
 
 INTERNSHIP = re.compile(r"\b(interns?|internships?|co-?ops?)\b", re.IGNORECASE)
-# SkillBridge is only for people leaving the military.
-NOT_FOR_STUDENTS = re.compile(r"skillbridge", re.IGNORECASE)
+# SkillBridge is only for people leaving the military; the rest run internships.
+NOT_FOR_STUDENTS = re.compile(
+    r"skillbridge|\b(internships?|interns?|co-?op) (program )?(manager|coordinator|recruiter|director|lead)\b",
+    re.IGNORECASE,
+)
 TERM = re.compile(r"\b(spring|summer|fall|winter)\s+(20\d\d)\b", re.IGNORECASE)
 REMOTE = re.compile(r"\bremote\b", re.IGNORECASE)
-UNITED_STATES = re.compile(r"\b(US|USA|United States)\b|\bU\.S\.")
+# IN and DE are left out because they usually mean India and Germany.
+STATES = (
+    "Alabama Alaska Arizona Arkansas California Colorado Connecticut Delaware Florida Georgia Hawaii Idaho "
+    "Illinois Indiana Iowa Kansas Kentucky Louisiana Maine Maryland Massachusetts Michigan Minnesota "
+    "Mississippi Missouri Montana Nebraska Nevada Ohio Oklahoma Oregon Pennsylvania Tennessee Texas Utah "
+    "Vermont Virginia Washington Wisconsin Wyoming "
+    "AL AK AZ AR CA CO CT FL GA HI ID IL IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR "
+    "PA RI SC SD TN TX UT VT VA WA WV WI WY DC"
+).split() + ["New Hampshire", "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota"]
+STATES += ["Rhode Island", "South Carolina", "South Dakota", "West Virginia"]
+UNITED_STATES = re.compile(r"\b(US|USA|United States|" + "|".join(STATES) + r")\b|\bU\.S\.")
+NOT_US = re.compile(r"\bnon-?\s?U\.?S\b|\b(outside|except)\b", re.IGNORECASE)
 FILLER = re.compile(r"\b(remote|fully|flexible|or|in|the)\b|[^A-Za-z]", re.IGNORECASE)
 
 
@@ -65,13 +79,21 @@ def board_names(source_listings):
 def boards_for_this_hour(names, now):
     turn = int(now // 3600) % HOURS_PER_ROUND
     others = sorted(set(names) - set(GEORGIA_BOARDS))
-    return GEORGIA_BOARDS + [n for n in others if zlib.crc32(n.encode()) % HOURS_PER_ROUND == turn]
+    due = [n for n in others if zlib.crc32(n.encode()) % HOURS_PER_ROUND == turn]
+    # Start further along each day, so if runs keep stopping early it isn't
+    # always the same boards that miss out.
+    start = int(now // 86400) * 17 % len(due) if due else 0
+    return GEORGIA_BOARDS + due[start:] + due[:start]
 
 
-def _is_us_remote(location):
-    if not REMOTE.search(location) or re.search("hybrid", location, re.IGNORECASE):
+def _is_us_remote(location, all_locations):
+    if not REMOTE.search(location) or NOT_US.search(location) or re.search("hybrid", location, re.IGNORECASE):
         return False
-    return bool(UNITED_STATES.search(location)) or not FILLER.sub("", location)
+    if UNITED_STATES.search(location):
+        return True
+    # Just "Remote": trust it unless the job's other locations are all abroad.
+    others = [place for place in all_locations if place != location]
+    return not FILLER.sub("", location) and (not others or any(map(UNITED_STATES.search, others)))
 
 
 def to_listing(job, board):
@@ -79,9 +101,11 @@ def to_listing(job, board):
     title = " ".join(str(job["title"]).split())
     if not INTERNSHIP.search(title) or NOT_FOR_STUDENTS.search(title):
         return None
+    if job.get("internal_job_id", 0) is None:
+        return None  # An "expression of interest", not a real opening.
     locations = [part.strip() for part in str((job.get("location") or {}).get("name") or "").split(";")]
     locations = [part for part in locations if part]
-    if not any(is_georgia(place) or _is_us_remote(place) for place in locations):
+    if not any(is_georgia(place) or _is_us_remote(place, locations) for place in locations):
         return None
     published = datetime.fromisoformat(job["first_published"].replace("Z", "+00:00"))
     return {
@@ -100,6 +124,7 @@ def to_listing(job, board):
 def fetch_greenhouse(source_listings, now=None):
     """Listings from the Greenhouse boards due this hour. Never raises."""
     listings = []
+    openings = set()
     checked = refusals = 0
     try:
         boards = boards_for_this_hour(board_names(source_listings), now or time.time())
@@ -115,6 +140,8 @@ def fetch_greenhouse(source_listings, now=None):
                     continue  # The company closed its board.
                 response.raise_for_status()
                 jobs = response.json()["jobs"]
+                if not isinstance(jobs, list):
+                    raise ValueError("unexpected answer")
             except (requests.RequestException, ValueError, KeyError, TypeError):
                 refusals += 1
                 continue
@@ -125,8 +152,14 @@ def fetch_greenhouse(source_listings, now=None):
                     listing = to_listing(job, board)
                 except (KeyError, TypeError, ValueError, AttributeError):
                     continue  # One odd job must not hide the others.
-                if listing:
-                    listings.append(listing)
+                if not listing:
+                    continue
+                # Some companies list one opening on two boards.
+                opening = (job.get("internal_job_id"), listing["title"], tuple(listing["locations"]))
+                if opening[0] and opening in openings:
+                    continue
+                openings.add(opening)
+                listings.append(listing)
         print(f"Greenhouse: checked {checked} of {len(boards)} boards, {len(listings)} matching internships.")
     except Exception as exc:
         print(f"Greenhouse check failed: {type(exc).__name__}", file=sys.stderr)

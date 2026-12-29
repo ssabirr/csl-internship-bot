@@ -56,7 +56,7 @@ def test_job_is_converted_to_a_listing():
 
 @pytest.mark.parametrize(
     "title, wanted",
-    [("Co-op, Finance", True), ("Internship", True), ("Internal Auditor", False), ("SkillBridge Intern", False)],
+    [("Co-op, Finance", True), ("Internship", True), ("Internal Auditor", False), ("Internship Program Manager", False), ("SkillBridge Intern", False)],
 )
 def test_only_student_internships(title, wanted):
     assert bool(to_listing(gh_job(title=title), "x")) is wanted
@@ -77,6 +77,15 @@ def test_only_student_internships(title, wanted):
         ("Tbilisi, Georgia", False),
         ("1200 W Georgia St, Vancouver", False),
         ("Atlanta, TX", False),
+        ("Atlanta, Texas", False),
+        ("Georgia, Vermont", False),
+        ("Gori, Georgia", False),
+        ("ATLANTA, GEORGIA", True),
+        ("Remote - Texas", True),
+        ("Remote, NY", True),
+        ("Remote; Austin, TX", True),
+        ("London; Remote", False),
+        ("Remote (non-US)", False),
         ("Austin, TX", False),
         ("", False),
     ],
@@ -141,3 +150,56 @@ def test_never_raises(monkeypatch):
 )
 def test_all_greenhouse_links_to_a_job_match(url):
     assert job_key({"url": url}) == "job|greenhouse|1234567"
+
+
+def test_expressions_of_interest_are_skipped():
+    assert to_listing({**gh_job(), "internal_job_id": None}, "x") is None
+    assert to_listing({**gh_job(), "internal_job_id": 5}, "x")
+
+
+def test_company_falls_back_to_the_board_name():
+    assert to_listing({**gh_job(), "company_name": None}, "acme")["company_name"] == "acme"
+
+
+def test_one_opening_on_two_boards_is_kept_once(monkeypatch):
+    feeds = {
+        GEORGIA_BOARDS[0]: [{**gh_job(id=1111111), "internal_job_id": 7}],
+        GEORGIA_BOARDS[1]: [
+            {**gh_job(id=2222222), "internal_job_id": 7},
+            {**gh_job(id=3333333, place="Macon, GA"), "internal_job_id": 7},
+        ],
+    }
+    _feeds(monkeypatch, lambda board: (200, {"jobs": feeds.get(board, [])}))
+    assert [item["id"] for item in fetch_greenhouse([])] == ["greenhouse-1111111", "greenhouse-3333333"]
+
+
+def test_closed_boards_and_scattered_failures_do_not_stop_the_check(monkeypatch):
+    state = {"n": 0}
+
+    def handler(board):
+        state["n"] += 1
+        return [(404, None), (500, None), (200, {"jobs": 5}), (200, {"jobs": []})][state["n"] % 4]
+
+    assert len(_feeds(monkeypatch, handler)) == 0
+    calls = _feeds(monkeypatch, handler)
+    fetch_greenhouse([])
+    assert calls == GEORGIA_BOARDS
+
+
+def test_stops_after_its_time_limit(monkeypatch):
+    clock = iter(range(0, 10_000, 60))
+    monkeypatch.setattr("greenhouse.time.monotonic", lambda: next(clock))
+    calls = _feeds(monkeypatch, lambda board: (200, {"jobs": []}))
+    fetch_greenhouse([])
+    assert len(calls) == 2
+
+
+def test_start_moves_so_no_board_is_always_last():
+    names = {f"board{n}" for n in range(300)}
+    firsts = {boards_for_this_hour(names, day * 86400)[len(GEORGIA_BOARDS)] for day in range(10)}
+    assert len(firsts) > 5
+
+
+def test_numbers_that_are_not_greenhouse_ids_are_ignored():
+    assert "greenhouse|" not in job_key({"url": "https://acme.com/jobs/1234567?token=7654321"})
+    assert "greenhouse|" not in job_key({"url": "https://acme.com/?gh_jid=abc"})

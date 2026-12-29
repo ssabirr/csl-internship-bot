@@ -40,11 +40,13 @@ FIELD_ALIASES = {
     "product management": "product",
 }
 
-# The state, however it's written, but not the country, Georgia St or Atlanta, TX.
+# The state, however it's written, but not the country, a street, or towns
+# named Atlanta or Georgia in other states.
 GEORGIA = re.compile(
-    r"\bGA\b|\bAtlanta\b(?!, (?!GA\b)[A-Z]{2}\b)|\bGeorgia\b(?! (?:St|Street|Ave|Avenue|Rd|Road)\b)"
+    r"\bGA\b|(?i:\bAtlanta\b)(?!, (?:Texas\b|(?!GA\b)[A-Z]{2}\b))"
+    r"|(?i:\bGeorgia\b(?!, (?:VT|Vermont)\b| (?:St|Street|Ave|Avenue|Rd|Road)\b))"
 )
-GEORGIA_COUNTRY = re.compile(r"\b(Tbilisi|Batumi|Kutaisi)\b")
+GEORGIA_COUNTRY = re.compile(r"\b(Tbilisi|Batumi|Kutaisi|Gori|Rustavi)\b", re.IGNORECASE)
 REMOTE = re.compile(r"\bremote\b", re.IGNORECASE)
 
 

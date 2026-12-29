@@ -179,7 +179,8 @@ def drop_known_jobs(listings, source_listings, seen, resolved):
     repeats = []
     for listing in sorted(listings, key=lambda item: not item.get("category")):
         key = job_key(listing, resolved)
-        if key in posted_keys or fingerprint(key) in seen:
+        old_key = job_key(listing, resolved, address_only=True)
+        if key in posted_keys or not seen.isdisjoint({fingerprint(key), fingerprint(old_key)}):
             repeats.append((listing, None))
         elif key in kept:
             repeats.append((listing, kept[key]))
