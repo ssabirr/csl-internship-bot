@@ -40,7 +40,13 @@ FIELD_ALIASES = {
     "product management": "product",
 }
 
-GEORGIA = re.compile(r"\bGA\b|^Georgia$|\bGeorgia, (?:USA?|United States)\b|^Atlanta$")
+# The state, however it's written, but not the country, a street, or towns
+# named Atlanta or Georgia in other states.
+GEORGIA = re.compile(
+    r"\bGA\b|(?i:\bAtlanta\b)(?!, (?:Texas\b|(?!GA\b)[A-Z]{2}\b))"
+    r"|(?i:\bGeorgia\b(?!, (?:VT|Vermont)\b| (?:St|Street|Ave|Avenue|Rd|Road)\b))"
+)
+GEORGIA_COUNTRY = re.compile(r"\b(Tbilisi|Batumi|Kutaisi|Gori|Rustavi|Vancouver)\b", re.IGNORECASE)
 REMOTE = re.compile(r"\bremote\b", re.IGNORECASE)
 
 
@@ -72,8 +78,12 @@ def _strings(value):
     return [str(item).strip() for item in value if item is not None and str(item).strip()]
 
 
+def is_georgia(location):
+    return bool(GEORGIA.search(location)) and not GEORGIA_COUNTRY.search(location)
+
+
 def _is_local(location):
-    return bool(GEORGIA.search(location) or REMOTE.search(location))
+    return bool(is_georgia(location) or REMOTE.search(location))
 
 
 def _locations(listing):
@@ -85,7 +95,7 @@ def _locations(listing):
 def _badges(listings):
     locations = [loc for listing in listings for loc in _strings(listing.get("locations"))]
     badges = []
-    if any(GEORGIA.search(loc) for loc in locations):
+    if any(is_georgia(loc) for loc in locations):
         badges.append("📍 **Georgia**")
     if any(REMOTE.search(loc) for loc in locations):
         badges.append("📍 **Remote**")

@@ -9,7 +9,7 @@ PantherWatch finds new internships and posts them to Discord. It runs on GitHub 
 - Checks for new internships about once an hour.
 - Posts jobs listed in the last 5 days, in every field, with no daily limit.
 - Combines similar jobs into one post, and keeps every application link.
-- Recognises when both sources list the same job, and posts it once.
+- Recognises when several sources list the same job, and posts it once.
 - Remembers what it has posted, separately for each server, to avoid repeats.
 
 ## How to read a listing
@@ -48,7 +48,7 @@ A grouped post uses the color of its most common field.
 ### Good to know
 
 - The newest post in each check is at the bottom.
-- Missing details mean the source didn't provide them. Only one of the two sources gives field and degree.
+- Missing details mean the source didn't provide them. Only SimplifyJobs gives field and degree.
 - A repeat can still slip through now and then, for example if a company posts the same job at two addresses.
 - Jobs can close after they are posted. The company's page is always the final word.
 - The bot does not check listings itself. Never pay to apply, and be careful with any page that asks for bank details.
@@ -59,6 +59,8 @@ A grouped post uses the color of its most common field.
 |---|---|
 | [SimplifyJobs/Summer2027-Internships](https://github.com/SimplifyJobs/Summer2027-Internships) | Company, title, link, locations, date, field, term, degree |
 | [vanshb03/Summer2027-Internships](https://github.com/vanshb03/Summer2027-Internships) | Company, title, link, locations, date, season |
+
+**Company job boards.** The bot also reads the public [Greenhouse](https://docs.greenhouse.io/job-board.html) job boards of companies that appear in the lists above. It keeps only internships in Georgia, or remote within the US, and skips jobs already posted. Boards that have had Georgia jobs are checked every hour, and the rest about every 6 hours. This gives company, title, link, locations, date and sometimes term.
 
 ## Where it posts
 
@@ -71,8 +73,8 @@ A grouped post uses the color of its most common field.
 ## How it works
 
 1. GitHub Actions starts `check_internships.py`.
-2. It downloads both sources and keeps open jobs from the last 5 days that a server hasn't had yet.
-3. `job_match.py` removes jobs already posted from the other source.
+2. It downloads both sources, checks some Greenhouse boards, and keeps open jobs from the last 5 days that a server hasn't had yet.
+3. `job_match.py` removes jobs already posted from another source.
 4. `post_format.py` groups the rest and builds the posts.
 5. It posts to each server, oldest first. A problem in one server doesn't stop the others.
 6. `save_state.sh` saves `posted.json`, the bot's memory, back to GitHub.
@@ -94,7 +96,8 @@ A grouped post uses the color of its most common field.
 | File | Purpose |
 |---|---|
 | `check_internships.py` | Finds new jobs and posts them |
-| `job_match.py` | Recognises the same job in both sources |
+| `greenhouse.py` | Finds Georgia and remote internships on company job boards |
+| `job_match.py` | Recognises the same job across sources |
 | `post_format.py` | Grouping and appearance |
 | `posted.json` | Memory of what was posted. Don't edit it by hand. |
 | `save_state.sh` | Saves the memory to GitHub |
@@ -114,6 +117,7 @@ A grouped post uses the color of its most common field.
 | Servers | `DESTINATIONS` | 3 |
 | Roles needed for a company post | `COMPANY_POST_MIN_ROLES` in `post_format.py` | 3 |
 | Fields, emoji and colors | `FIELDS` in `post_format.py` | 5 fields |
+| Boards checked every hour | `GEORGIA_BOARDS` in `greenhouse.py` | 26 companies |
 | Time between runs | GitHub: Settings > Environments > `hourly-timer`. Must be at least 45. | 60 minutes |
 
 The bot's Discord token is a GitHub Actions secret named `DISCORD_BOT_TOKEN`. Never put it in a file.
@@ -121,6 +125,8 @@ The bot's Discord token is a GitHub Actions secret named `DISCORD_BOT_TOKEN`. Ne
 ## Common tasks
 
 **Run it now:** GitHub > Actions > *Check for new internships* > Run workflow.
+
+**Catch up on older Georgia jobs:** do the same, but first type a number of days (1 to 60) in the box. That run also posts Georgia jobs from Greenhouse up to that old. It skips jobs already posted, and later runs go back to the 5-day limit. If the run fails partway, start it again with the same number to post the rest.
 
 **Add a server**
 1. Invite the bot with View Channels, Send Messages and Embed Links.

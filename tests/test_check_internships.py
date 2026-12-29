@@ -24,6 +24,7 @@ from post_format import DESCRIPTION_MAX_LEN, TITLE_MAX_LEN, escape_markdown, for
 @pytest.fixture(autouse=True)
 def sleeps(monkeypatch):
     """No test really sleeps; tests can inspect what would have been slept."""
+    monkeypatch.setattr("check_internships.fetch_greenhouse", lambda listings: [])
     recorded = []
     monkeypatch.setattr("check_internships.time.sleep", recorded.append)
     return recorded
@@ -943,3 +944,88 @@ def test_run_survives_a_crash_while_resolving_links(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as result:
         ci.main()
     assert result.value.code == 0 and called == ["gsu", "icna", "hub"]
+
+
+# --- Greenhouse as an extra source -------------------------------------------
+
+
+def test_main_posts_greenhouse_jobs_with_the_main_sources(monkeypatch, tmp_path):
+    import check_internships as ci
+
+    received = []
+    monkeypatch.setattr(ci, "STATE_PATH", str(tmp_path / "posted.json"))
+    monkeypatch.setattr(ci, "fetch_all_sources", lambda sources: ([_listing("a")], []))
+    monkeypatch.setattr(ci, "fetch_greenhouse", lambda listings: [_listing("greenhouse-1")])
+    monkeypatch.setattr(ci, "process_destination", lambda name, dest, src, *a, **k: received.append(src) or True)
+    with pytest.raises(SystemExit):
+        ci.main()
+    assert [[item["id"] for item in src] for src in received] == [["a", "greenhouse-1"]] * 3
+
+
+def test_greenhouse_job_posted_under_the_old_key_is_not_reposted(monkeypatch):
+    now = int(time.time())
+    job = _distinct_listing(1, now)
+    job["url"] = "https://job-boards.greenhouse.io/acme/jobs/1234567"
+    old = "job|job-boards.greenhouse.io/acme/jobs/1234567?#"
+    state = {"destinations": {"gsu": {"seen": {fingerprint(old)}}}}
+    assert _post_all(monkeypatch, [job], state, now, {}) == (True, "")
+
+
+def _greenhouse_job(number, now, days_old, place="Atlanta, GA", **extra):
+    job = _distinct_listing(number, now - days_old * 86400)
+    job.update(id=f"greenhouse-{number}", locations=[place], **extra)
+    return job
+
+
+def test_catch_up_only_relaxes_age_for_georgia_jobs(monkeypatch):
+    from check_internships import allow_older_georgia_jobs
+
+    now = int(time.time())
+    jobs = [
+        _greenhouse_job(1, now, 12),
+        _greenhouse_job(2, now, 16),
+        _greenhouse_job(3, now, 12, place="Remote"),
+        _greenhouse_job(4, now, 1, place="Remote"),
+    ]
+    main_source = _distinct_listing(5, now - 12 * 86400)
+    main_source["locations"] = ["Atlanta, GA"]
+    allow_older_georgia_jobs(jobs, "14")
+    found = find_new_listings(jobs + [main_source], set(), now=now)
+    assert {job["id"] for job in found} == {"greenhouse-1", "greenhouse-4"}
+    # Posted once: running it again finds nothing.
+    state = {"destinations": {"gsu": {"seen": set()}}}
+    assert _post_all(monkeypatch, jobs, state, now, {})[1]
+    assert _post_all(monkeypatch, jobs, state, now, {}) == (True, "")
+
+
+@pytest.mark.parametrize("days", ["", " ", "0", "-3", "61", "abc", "1e3"])
+def test_catch_up_ignores_unusable_days(days):
+    from check_internships import allow_older_georgia_jobs
+
+    now = int(time.time())
+    jobs = [_greenhouse_job(1, now, 12)]
+    allow_older_georgia_jobs(jobs, days)
+    assert find_new_listings(jobs, set(), now=now) == []
+
+
+def test_opening_seen_on_one_board_is_not_reposted_from_another(monkeypatch):
+    now = int(time.time())
+    state = {"destinations": {"gsu": {"seen": set()}}}
+    first = _greenhouse_job(1, now, 1, opening="greenhouse-opening|7|x|y")
+    second = _greenhouse_job(2, now, 1, opening="greenhouse-opening|7|x|y")
+    assert _post_all(monkeypatch, [first], state, now, {})[1]
+    assert _post_all(monkeypatch, [second], state, now, {}) == (True, "")
+
+def test_main_applies_the_catch_up_days(monkeypatch, tmp_path):
+    import check_internships as ci
+
+    received = []
+    job = _greenhouse_job(1, int(time.time()), 12)
+    monkeypatch.setenv("GEORGIA_DAYS", "14")
+    monkeypatch.setattr(ci, "STATE_PATH", str(tmp_path / "posted.json"))
+    monkeypatch.setattr(ci, "fetch_all_sources", lambda sources: ([], []))
+    monkeypatch.setattr(ci, "fetch_greenhouse", lambda listings: [job])
+    monkeypatch.setattr(ci, "process_destination", lambda name, dest, src, *a, **k: received.append(src) or True)
+    with pytest.raises(SystemExit):
+        ci.main()
+    assert received[0][0]["catch_up_seconds"] == 14 * 86400

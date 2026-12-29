@@ -6,7 +6,12 @@ on:
     # Hourly, but off minute 0: that's GitHub's busiest moment, when scheduled
     # runs are most likely to be delayed or dropped.
     - cron: "17 * * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      georgia_days:
+        description: "Optional: also post Georgia jobs on Greenhouse from the last N days (1-60)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -42,6 +47,7 @@ jobs:
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           CHECKPOINT_COMMAND: bash save_state.sh
+          GEORGIA_DAYS: ${{ inputs.georgia_days }}
         run: python check_internships.py
 
       # Runs even when the script exits non-zero: batches that did post are

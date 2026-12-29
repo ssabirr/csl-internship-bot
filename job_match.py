@@ -72,8 +72,20 @@ def _job_name(listing):
     return " ".join(text.lower().split())
 
 
-def job_key(listing, resolved=None):
+def _greenhouse_id(host, path, query):
+    """Greenhouse's own job number, which appears in several forms of link."""
+    number = query.get("gh_jid", "")
+    if not number and host.endswith("greenhouse.io"):
+        in_path = re.search(r"/jobs/(\d+)", path)
+        number = in_path.group(1) if in_path else query.get("token", "")
+    return number if re.fullmatch(r"\d{5,}", number) else ""
+
+
+def job_key(listing, resolved=None, address_only=False):
     """The same text for the same job, whichever source it came from.
+
+    `address_only` gives the form used before Greenhouse numbers were
+    recognised, so jobs posted back then still match.
 
     Never raises: one odd listing must not stop the others from posting.
     """
@@ -83,6 +95,9 @@ def job_key(listing, resolved=None):
         parts = urlsplit(url)
         query = sorted((k, v) for k, v in parse_qsl(parts.query) if not TRACKING_PARAM.match(k))
         host = (parts.hostname or "").lower().removeprefix("www.")
+        greenhouse_id = _greenhouse_id(host, parts.path, dict(query))
+        if greenhouse_id and not address_only:
+            return f"job|greenhouse|{greenhouse_id}"
         query = urlencode(query, errors="surrogatepass")
     except ValueError:
         return f"job|{url}"
