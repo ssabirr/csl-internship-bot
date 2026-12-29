@@ -8,7 +8,7 @@ import requests
 
 from greenhouse import fetch_greenhouse
 from job_match import is_short_link, job_key, resolve_short_links
-from post_format import format_embed, group_listings, pack_messages
+from post_format import format_embed, group_listings, is_georgia, pack_messages
 
 SOURCES = [
     (
@@ -46,6 +46,8 @@ CORRUPTION_GUARD_THRESHOLD = 1000
 # data, or a listing this bot simply hadn't seen yet) shows up as "new".
 MAX_LISTING_AGE_DAYS = 5
 MAX_LISTING_AGE_SECONDS = MAX_LISTING_AGE_DAYS * 86400
+# The furthest back a run started by hand can reach for Georgia jobs.
+MAX_CATCH_UP_DAYS = 60
 
 # When Discord rate-limits us (HTTP 429), wait this long and retry the same
 # batch. Waits are capped per destination so a run always ends inside the
@@ -134,7 +136,11 @@ def fingerprint(value):
 
 
 def listing_fingerprints(listing):
-    return {fingerprint(listing.get("id")), fingerprint(dedup_key(listing))}
+    prints = {fingerprint(listing.get("id")), fingerprint(dedup_key(listing))}
+    if listing.get("opening"):
+        # The same opening on a company's other Greenhouse board.
+        prints.add(fingerprint(listing["opening"]))
+    return prints
 
 
 def _is_recent(listing, now, max_age_seconds):
@@ -146,7 +152,7 @@ def _is_recent(listing, now, max_age_seconds):
     date_posted = listing.get("date_posted")
     if not isinstance(date_posted, (int, float)) or isinstance(date_posted, bool):
         return True
-    return (now - date_posted) <= max_age_seconds
+    return (now - date_posted) <= max(max_age_seconds, listing.get("catch_up_seconds", 0))
 
 
 def find_new_listings(source_listings, seen, now=None):
@@ -606,6 +612,26 @@ def process_destination(name, destination, source_listings, state, save_callback
     return not had_client_error
 
 
+def allow_older_georgia_jobs(greenhouse_listings, days_text):
+    """For a run started by hand: let older Georgia jobs from Greenhouse through.
+
+    Only the age limit changes. Jobs already posted are still skipped.
+    """
+    if not days_text.strip():
+        return
+    try:
+        days = int(days_text)
+    except ValueError:
+        days = 0
+    if not 1 <= days <= MAX_CATCH_UP_DAYS:
+        print(f"Ignoring the Georgia catch-up: days must be 1 to {MAX_CATCH_UP_DAYS}.", file=sys.stderr)
+        return
+    for listing in greenhouse_listings:
+        if any(is_georgia(place) for place in listing["locations"]):
+            listing["catch_up_seconds"] = days * 86400
+    print(f"Including Georgia jobs on Greenhouse from the last {days} days.")
+
+
 def short_links_needed(source_listings, state):
     """Short-linked listings that at least one server is about to handle."""
     seen_everywhere = set.intersection(
@@ -634,7 +660,9 @@ def main():
         save_state(STATE_PATH, state)
 
     # An extra source: its failures don't count as a failed source.
-    source_listings = source_listings + fetch_greenhouse(source_listings)
+    greenhouse_listings = fetch_greenhouse(source_listings)
+    allow_older_georgia_jobs(greenhouse_listings, os.environ.get("GEORGIA_DAYS", ""))
+    source_listings = source_listings + greenhouse_listings
 
     sources_complete = not failed_sources
 

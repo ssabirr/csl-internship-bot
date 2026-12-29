@@ -38,23 +38,24 @@ MAX_SECONDS = 150
 INTERNSHIP = re.compile(r"\b(interns?|internships?|co-?ops?)\b", re.IGNORECASE)
 # SkillBridge is only for people leaving the military; the rest run internships.
 NOT_FOR_STUDENTS = re.compile(
-    r"skillbridge|\b(internships?|interns?|co-?op) (program )?(manager|coordinator|recruiter|director|lead)\b",
+    r"skillbridge|\brecruiter, interns|\b(internships?|interns?|co-?op) (program )?(manager|coordinator|recruiter|director|lead)\b",
     re.IGNORECASE,
 )
 TERM = re.compile(r"\b(spring|summer|fall|winter)\s+(20\d\d)\b", re.IGNORECASE)
 REMOTE = re.compile(r"\bremote\b", re.IGNORECASE)
-# IN and DE are left out because they usually mean India and Germany.
+# IN and DE are left out because they usually mean India and Germany, and OR
+# because it is also a word.
 STATES = (
     "Alabama Alaska Arizona Arkansas California Colorado Connecticut Delaware Florida Georgia Hawaii Idaho "
     "Illinois Indiana Iowa Kansas Kentucky Louisiana Maine Maryland Massachusetts Michigan Minnesota "
     "Mississippi Missouri Montana Nebraska Nevada Ohio Oklahoma Oregon Pennsylvania Tennessee Texas Utah "
     "Vermont Virginia Washington Wisconsin Wyoming "
-    "AL AK AZ AR CA CO CT FL GA HI ID IL IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR "
+    "AL AK AZ AR CA CO CT FL GA HI ID IL IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK "
     "PA RI SC SD TN TX UT VT VA WA WV WI WY DC"
 ).split() + ["New Hampshire", "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota"]
-STATES += ["Rhode Island", "South Carolina", "South Dakota", "West Virginia"]
+STATES += ["Chicago", "NYC", "SF", "San Francisco", "Rhode Island", "South Carolina", "South Dakota", "West Virginia"]
 UNITED_STATES = re.compile(r"\b(US|USA|United States|" + "|".join(STATES) + r")\b|\bU\.S\.")
-NOT_US = re.compile(r"\bnon-?\s?U\.?S\b|\b(outside|except)\b", re.IGNORECASE)
+NOT_US = re.compile(r"\bnon-?\s?(U\.?S|remote)\b|\b(outside|except|Canada|Ontario|Toronto|Tel Aviv|Israel|Bogot[aá]|Colombia)\b", re.IGNORECASE)
 FILLER = re.compile(r"\b(remote|fully|flexible|or|in|the)\b|[^A-Za-z]", re.IGNORECASE)
 
 
@@ -108,7 +109,7 @@ def to_listing(job, board):
     if not any(is_georgia(place) or _is_us_remote(place, locations) for place in locations):
         return None
     published = datetime.fromisoformat(job["first_published"].replace("Z", "+00:00"))
-    return {
+    listing = {
         "id": f"greenhouse-{job['id']}",
         "company_name": str(job.get("company_name") or board).strip(),
         "title": title,
@@ -119,6 +120,10 @@ def to_listing(job, board):
         "active": True,
         "source": "Greenhouse",
     }
+    if job.get("internal_job_id"):
+        # Some companies list one opening on two boards, with different links.
+        listing["opening"] = f"greenhouse-opening|{job['internal_job_id']}|{title}|{';'.join(locations)}"
+    return listing
 
 
 def fetch_greenhouse(source_listings, now=None):
@@ -154,9 +159,8 @@ def fetch_greenhouse(source_listings, now=None):
                     continue  # One odd job must not hide the others.
                 if not listing:
                     continue
-                # Some companies list one opening on two boards.
-                opening = (job.get("internal_job_id"), listing["title"], tuple(listing["locations"]))
-                if opening[0] and opening in openings:
+                opening = listing.get("opening")
+                if opening and opening in openings:
                     continue
                 openings.add(opening)
                 listings.append(listing)

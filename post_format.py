@@ -46,7 +46,7 @@ GEORGIA = re.compile(
     r"\bGA\b|(?i:\bAtlanta\b)(?!, (?:Texas\b|(?!GA\b)[A-Z]{2}\b))"
     r"|(?i:\bGeorgia\b(?!, (?:VT|Vermont)\b| (?:St|Street|Ave|Avenue|Rd|Road)\b))"
 )
-GEORGIA_COUNTRY = re.compile(r"\b(Tbilisi|Batumi|Kutaisi|Gori|Rustavi)\b", re.IGNORECASE)
+GEORGIA_COUNTRY = re.compile(r"\b(Tbilisi|Batumi|Kutaisi|Gori|Rustavi|Vancouver)\b", re.IGNORECASE)
 REMOTE = re.compile(r"\bremote\b", re.IGNORECASE)
 
 
