@@ -14,7 +14,6 @@ from check_internships import (
     escape_markdown,
     find_new_listings,
     fingerprint,
-    forget_absent,
     format_embed,
     listing_fingerprints,
     post_with_retry,
@@ -75,6 +74,7 @@ def test_sorted_oldest_first_by_date_posted():
         _listing("newer", date_posted=200),
         _listing("older", date_posted=100),
     ]
+    listings[0]["url"] += "/newer"  # otherwise they are the same job
     # now=1000 keeps these tiny fixture timestamps "recent" -- this test is
     # about sort order, not the freshness filter (covered separately below).
     result = find_new_listings(listings, [], now=1000)
@@ -226,7 +226,7 @@ def test_load_state_returns_none_when_missing(tmp_path):
 def test_load_state_migrates_older_formats(tmp_path, old, name, values):
     path = tmp_path / "posted.json"
     path.write_text(json.dumps(old), encoding="utf-8")
-    expected = {"seen": {fingerprint(v) for v in values}, "absent": {}}
+    expected = {"seen": {fingerprint(v) for v in values}}
     assert load_state(str(path)) == {"destinations": {name: expected}}
 
 
@@ -234,8 +234,8 @@ def test_save_then_load_round_trips_multiple_destinations(tmp_path):
     path = str(tmp_path / "posted.json")
     state = {
         "destinations": {
-            "gsu": {"seen": {"f2", "f1"}, "absent": {"f1": 20000}},
-            "icna": {"seen": set(), "absent": {}},
+            "gsu": {"seen": {"f2", "f1"}},
+            "icna": {"seen": set()},
         }
     }
     save_state(path, state)
@@ -243,30 +243,20 @@ def test_save_then_load_round_trips_multiple_destinations(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["posted.json"]
 
 
-# --- forgetting listings gone from every source ------------------------------
-
-
-def test_forget_absent_waits_30_days_and_keeps_closed_listings():
-    closed = _listing("closed", active=False)
-    dest = {"seen": {fingerprint("gone")} | listing_fingerprints(closed), "absent": {}}
-    assert forget_absent(dest, [closed], today=100) == 0
-    assert dest["absent"] == {fingerprint("gone"): 100}
-    assert forget_absent(dest, [closed], today=129) == 0
-    assert forget_absent(dest, [closed], today=130) == 1
-    assert dest == {"seen": listing_fingerprints(closed), "absent": {}}
-
-
-def test_forget_absent_restarts_the_clock_if_a_listing_returns():
+def test_lone_surrogate_in_a_listing_does_not_crash():
     listing = _listing("a")
-    dest = {"seen": listing_fingerprints(listing), "absent": {}}
-    forget_absent(dest, [], today=100)
-    forget_absent(dest, [listing], today=120)
-    assert dest["absent"] == {}
-    assert forget_absent(dest, [], today=140) == 0
-    assert dest["seen"] == listing_fingerprints(listing)
+    listing["title"] = "Intern \ud83d"
+    assert find_new_listings([listing], set()) == [listing]
+
+
+def test_same_job_from_two_sources_is_posted_once():
+    assert len(find_new_listings([_listing("a"), _listing("b")], set())) == 1
 
 
 # --- rate limiting -----------------------------------------------------------
+
+
+BOT = {"name": "gsu", "type": "bot", "channel_id": "1"}
 
 
 def _http_error(status, retry_after=None):
@@ -292,14 +282,14 @@ def _post_failing_with(monkeypatch, errors):
 
 def test_429_waits_five_minutes_then_retries_same_batch(monkeypatch, sleeps):
     sent = _post_failing_with(monkeypatch, [_http_error(429, 2)])
-    assert post_with_retry("gsu", {}, "t", ["batch"], 3) == 2
+    assert post_with_retry("gsu", BOT, "t", ["batch"], 3) == 2
     assert sleeps == [300]
     assert sent == [["batch"]]
 
 
 def test_429_waits_longer_when_discord_asks_for_longer(monkeypatch, sleeps):
     _post_failing_with(monkeypatch, [_http_error(429, 320)])
-    post_with_retry("gsu", {}, "t", ["batch"], 3)
+    post_with_retry("gsu", BOT, "t", ["batch"], 3)
     assert sleeps == [320]
 
 
@@ -308,14 +298,15 @@ def test_429_waits_longer_when_discord_asks_for_longer(monkeypatch, sleeps):
     [
         ([_http_error(429) for _ in range(9)], [300, 300, 300]),
         ([_http_error(429, 3600)], []),
-        ([_http_error(500)], []),
-        ([requests.ConnectionError()], []),
+        ([_http_error(403)], []),
+        ([_http_error(500) for _ in range(9)], [2, 5, 10]),
+        ([requests.ConnectionError() for _ in range(9)], [2, 5, 10]),
     ],
 )
 def test_gives_up_after_three_waits_a_long_ban_or_other_errors(monkeypatch, sleeps, errors, waits):
     sent = _post_failing_with(monkeypatch, errors)
     with pytest.raises(requests.RequestException):
-        post_with_retry("gsu", {}, "t", ["batch"], 3)
+        post_with_retry("gsu", BOT, "t", ["batch"], 3)
     assert sleeps == waits
     assert sent == []
 
@@ -325,7 +316,7 @@ def test_rate_limited_run_succeeds_and_posts_each_listing_once(monkeypatch, slee
     listings = [_distinct_listing(n, now) for n in range(1, 26)]
     monkeypatch.setenv("DISCORD_BOT_TOKEN", "fake")
     sent = _post_failing_with(monkeypatch, [_http_error(429, 1)])
-    state = {"destinations": {"gsu": {"seen": set(), "absent": {}}}}
+    state = {"destinations": {"gsu": {"seen": set()}}}
     destination = {"name": "gsu", "type": "bot", "channel_id": "1"}
 
     assert process_destination("gsu", destination, listings, state, lambda: None, now=now) is True
@@ -639,9 +630,121 @@ def test_backfill_failure_retries_only_unposted_listings(monkeypatch):
     def fail_second(dest, auth, embeds):
         calls.append(len(embeds))
         if len(calls) == 2:
-            raise requests.ConnectionError()
+            raise _http_error(403)
 
     state = {"destinations": {}}
     assert _run_backfill(monkeypatch, listings, state, now, fail_second) is False
     assert _run_backfill(monkeypatch, listings, state, now, fail_second) is True
     assert calls == [10, 10, 10, 10]
+
+
+# --- resilience --------------------------------------------------------------
+
+
+def _run_gsu(listings, state, now, save=lambda: None):
+    return process_destination("gsu", BOT, listings, state, save, now=now)
+
+
+def _setup(monkeypatch, count, errors):
+    now = int(time.time())
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "fake")
+    sent = _post_failing_with(monkeypatch, errors)
+    listings = [_distinct_listing(n, now) for n in range(1, count + 1)]
+    return now, listings, sent, {"destinations": {"gsu": {"seen": set()}}}
+
+
+def test_state_is_saved_after_every_message(monkeypatch):
+    now, listings, sent, state = _setup(monkeypatch, 25, [])
+    saved = []
+    _run_gsu(listings, state, now, lambda: saved.append(len(state["destinations"]["gsu"]["seen"])))
+    assert saved == [20, 40, 50]
+
+
+def test_wait_cap_is_shared_by_all_messages_to_a_server(monkeypatch, sleeps):
+    now, listings, sent, state = _setup(monkeypatch, 30, [])
+    calls = []
+
+    def limited_every_other_call(dest, auth, embeds):
+        calls.append(1)
+        if len(calls) % 2:
+            raise _http_error(429)
+
+    monkeypatch.setattr("check_internships.post_embeds", limited_every_other_call)
+    monkeypatch.setattr("check_internships.MAX_RATE_LIMIT_WAITS", 2)
+    assert _run_gsu(listings, state, now) is False
+    assert sleeps.count(300) == 2
+
+
+def test_rejected_message_drops_only_the_bad_listing(monkeypatch):
+    now, listings, sent, state = _setup(monkeypatch, 10, [])
+    posted = []
+
+    def reject_job_5(dest, auth, embeds):
+        urls = [e["url"] for e in embeds]
+        if "https://example.com/job/5" in urls:
+            raise _http_error(400)
+        posted.extend(urls)
+
+    monkeypatch.setattr("check_internships.post_embeds", reject_job_5)
+    assert _run_gsu(listings, state, now) is False
+    assert posted == [f"https://example.com/job/{n}" for n in range(10, 0, -1) if n != 5]
+    posted.clear()
+    assert _run_gsu(listings, state, now) is True
+    assert posted == []
+
+
+def test_bot_messages_carry_a_stable_nonce_per_channel(monkeypatch):
+    import check_internships as ci
+
+    bodies = []
+
+    def fake_post(url, **kwargs):
+        bodies.append(kwargs["json"])
+        response = requests.Response()
+        response.status_code = 200
+        return response
+
+    monkeypatch.setattr("check_internships.requests.post", fake_post)
+    for channel in ("1", "1", "2"):
+        ci.post_embeds({"type": "bot", "channel_id": channel}, "t", [{"title": "x"}])
+    nonces = [b["nonce"] for b in bodies]
+    assert nonces[0] == nonces[1] != nonces[2]
+    assert len(nonces[0]) == 25 and all(b["enforce_nonce"] is True for b in bodies)
+
+
+def test_webhook_is_not_retried_after_an_ambiguous_failure(monkeypatch, sleeps):
+    _post_failing_with(monkeypatch, [requests.Timeout()])
+    with pytest.raises(requests.Timeout):
+        post_with_retry("w", {"type": "webhook"}, "url", ["batch"], 3)
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("payload, ok", [([], False), ({}, False), ([{"id": "a"}, "junk", None], True)])
+def test_source_payload_is_checked(monkeypatch, payload, ok):
+    import check_internships as ci
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return payload
+
+    monkeypatch.setattr("check_internships.requests.get", lambda url, timeout: Response())
+    listings, failed = ci.fetch_all_sources([("s", "http://s")])
+    assert (listings, failed) == (([{"id": "a"}], []) if ok else ([], ["s"]))
+
+
+def test_checkpoint_runs_before_a_long_wait_and_never_raises(monkeypatch, sleeps):
+    order = []
+    monkeypatch.setattr("check_internships.time.sleep", lambda s: order.append(s))
+
+    def fake_run(command, **kwargs):
+        order.append(command)
+        raise OSError()
+
+    monkeypatch.setenv("CHECKPOINT_COMMAND", "bash save_state.sh")
+    monkeypatch.setattr("check_internships.subprocess.run", fake_run)
+    _post_failing_with(monkeypatch, [_http_error(429)])
+    post_with_retry("gsu", BOT, "t", ["batch"], 3)
+    assert order == [["bash", "save_state.sh"], 300]

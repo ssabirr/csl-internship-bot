@@ -40,6 +40,7 @@ jobs:
         timeout-minutes: 55
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          CHECKPOINT_COMMAND: bash save_state.sh
         run: python check_internships.py
 
       # Runs even when the script exits non-zero: batches that did post are
@@ -47,9 +48,4 @@ jobs:
       # the next run would repost them.
       - name: Commit updated posted.json
         if: always()
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add posted.json
-          git diff --staged --quiet || git commit -m "chore: update posted listings"
-          git push
+        run: bash save_state.sh

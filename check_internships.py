@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 import requests
@@ -60,10 +61,8 @@ MAX_RETRY_AFTER_SECONDS = 330
 # Pause between messages so a burst doesn't trip the limit to begin with.
 SECONDS_BETWEEN_MESSAGES = 1.5
 
-# Forget a listing only once it has been gone from every source this long.
-# Never prune on date_posted alone: sources re-date old listings, and a
-# forgotten one would then be posted again.
-FORGET_AFTER_DAYS_ABSENT = 30
+# Short pauses before retrying a brief outage (5xx, timeout, dropped connection).
+TRANSIENT_RETRY_DELAYS = (2, 5, 10)
 
 REQUIRED_FIELDS = ("id", "title", "url", "date_posted", "company_name")
 MARKDOWN_SPECIAL_CHARS = "*_~`|>[]()"
@@ -154,7 +153,7 @@ def dedup_key(listing):
 
 def fingerprint(value):
     """Short stable stand-in for an id or dedup key, to keep state small."""
-    return hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(str(value).encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
 def listing_fingerprints(listing):
@@ -184,7 +183,15 @@ def find_new_listings(source_listings, seen, now=None):
         and _is_recent(listing, now, MAX_LISTING_AGE_SECONDS)
     ]
     new.sort(key=_sort_key)
-    return new
+    # Both sources often carry the same job; keep one copy of it.
+    unique = []
+    taken = set()
+    for listing in new:
+        prints = listing_fingerprints(listing)
+        if prints.isdisjoint(taken):
+            unique.append(listing)
+        taken |= prints
+    return unique
 
 
 def bootstrap_seen(source_listings):
@@ -241,9 +248,23 @@ def format_embed(listing):
 
 
 def fetch_source_listings(url):
-    response = requests.get(url, timeout=30)
-    response.raise_for_status()
-    return response.json()
+    """Fetch one source, retrying brief failures.
+
+    An empty or non-list response raises ValueError: it means the source is
+    broken, and must not be mistaken for "no internships exist".
+    """
+    for delay in (*TRANSIENT_RETRY_DELAYS, None):
+        try:
+            response = requests.get(url, timeout=30)
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, list) or not data:
+                raise ValueError("source is empty or not a list")
+            return [listing for listing in data if isinstance(listing, dict)]
+        except (requests.RequestException, ValueError):
+            if delay is None:
+                raise
+            time.sleep(delay)
 
 
 def fetch_all_sources(sources):
@@ -266,16 +287,17 @@ def fetch_all_sources(sources):
 
 def _from_ids_and_keys(data):
     values = [*data.get("ids", []), *data.get("keys", [])]
-    return {"seen": {fingerprint(value) for value in values}, "absent": {}}
+    return {"seen": {fingerprint(value) for value in values}}
 
 
 def load_state(path):
     """Load per-destination state, migrating every older format losslessly.
 
-    Returns {"destinations": {name: {"seen": set, "absent": dict}}}, or None
-    if the file doesn't exist (first run ever). "seen" holds fingerprints of
-    handled ids and dedup keys; "absent" maps a fingerprint to the epoch day
-    it was first missing from the sources. Older formats: a plain list of
+    Returns {"destinations": {name: {"seen": set}}}, or None if the file
+    doesn't exist (first run ever). "seen" holds fingerprints of handled ids
+    and dedup keys. Entries are never pruned: sources do bring listings back
+    with a fresh date months later, and forgetting one would repost it.
+    Older formats: a plain list of
     ids, a flat {"ids", "keys"} dict (both predate multiple destinations, so
     they belong to gsu), and {"ids", "keys"} per destination.
     """
@@ -290,7 +312,7 @@ def load_state(path):
     destinations = {}
     for name, dest in data["destinations"].items():
         if "seen" in dest:
-            destinations[name] = {"seen": set(dest["seen"]), "absent": dict(dest.get("absent", {}))}
+            destinations[name] = {"seen": set(dest["seen"])}
         else:
             destinations[name] = _from_ids_and_keys(dest)
     return {"destinations": destinations}
@@ -299,7 +321,7 @@ def load_state(path):
 def save_state(path, state):
     serializable = {
         "destinations": {
-            name: {"seen": sorted(dest["seen"]), "absent": dict(sorted(dest["absent"].items()))}
+            name: {"seen": sorted(dest["seen"])}
             for name, dest in state["destinations"].items()
         }
     }
@@ -312,21 +334,20 @@ def save_state(path, state):
     os.replace(temp_path, path)
 
 
-def forget_absent(dest_state, source_listings, today):
-    """Drop fingerprints whose listing left every source long ago.
+def checkpoint():
+    """Push posted.json now, if the workflow configured how.
 
-    Only call with a complete fetch. Listings that are closed but still
-    published count as present.
+    Called before long waits and after each destination, so a run that dies
+    later loses little. Failure is not fatal: the workflow saves again at the
+    end of the job.
     """
-    present = set()
-    for listing in source_listings:
-        if isinstance(listing, dict):
-            present |= listing_fingerprints(listing)
-    absent = {fp: dest_state["absent"].get(fp, today) for fp in dest_state["seen"] - present}
-    expired = {fp for fp, day in absent.items() if today - day >= FORGET_AFTER_DAYS_ABSENT}
-    dest_state["seen"] -= expired
-    dest_state["absent"] = {fp: day for fp, day in absent.items() if fp not in expired}
-    return len(expired)
+    command = os.environ.get("CHECKPOINT_COMMAND")
+    if not command:
+        return
+    try:
+        subprocess.run(command.split(), check=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Checkpoint failed ({type(exc).__name__}); will save at the end.", file=sys.stderr)
 
 
 DESTINATIONS = [
@@ -350,6 +371,12 @@ def _resolve_auth(destination):
     raise ValueError(f"Unknown destination type: {destination['type']!r}")
 
 
+def _nonce(destination, embeds):
+    """Same message, same nonce: Discord then drops an accidental repeat."""
+    content = json.dumps([destination["channel_id"], embeds], sort_keys=True)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:25]
+
+
 def post_embeds(destination, auth, embeds):
     """Posts a batch of embeds to one destination.
 
@@ -361,7 +388,10 @@ def post_embeds(destination, auth, embeds):
     if destination["type"] == "bot":
         url = f"https://discord.com/api/v10/channels/{destination['channel_id']}/messages"
         response = requests.post(
-            url, headers={"Authorization": f"Bot {auth}"}, json={"embeds": embeds}, timeout=30
+            url,
+            headers={"Authorization": f"Bot {auth}"},
+            json={"embeds": embeds, "nonce": _nonce(destination, embeds), "enforce_nonce": True},
+            timeout=30,
         )
     elif destination["type"] == "webhook":
         response = requests.post(auth, json={"embeds": embeds}, timeout=30)
@@ -390,19 +420,29 @@ def _retry_after_seconds(exc):
         return 0.0
 
 
-def post_with_retry(name, destination, auth, embeds, waits_left):
-    """post_embeds, but waits and retries on HTTP 429.
+def _is_transient(destination, exc):
+    # Webhooks have no nonce, so a retry there could post the message twice.
+    status = _status_code(exc)
+    return destination["type"] == "bot" and (status is None or status >= 500)
 
-    Returns the waits still available to this destination. Raises the last
-    exception once they run out, or straight away for any other error.
+
+def post_with_retry(name, destination, auth, embeds, waits_left):
+    """post_embeds, but waits out rate limits and retries brief outages.
+
+    Returns the rate-limit waits still available to this destination. Raises
+    the last exception once retries run out, or at once for other errors.
     """
+    delays = list(TRANSIENT_RETRY_DELAYS)
     while True:
         try:
             post_embeds(destination, auth, embeds)
             return waits_left
         except requests.RequestException as exc:
             if _status_code(exc) != 429:
-                raise
+                if not delays or not _is_transient(destination, exc):
+                    raise
+                time.sleep(delays.pop(0))
+                continue
             retry_after = _retry_after_seconds(exc)
             scope = exc.response.headers.get("X-RateLimit-Scope", "none given")
             print(f"[{name}] Rate limited (Retry-After {retry_after:g}s, scope {scope}).", flush=True)
@@ -411,6 +451,7 @@ def post_with_retry(name, destination, auth, embeds, waits_left):
             waits_left -= 1
             wait = max(RATE_LIMIT_WAIT_SECONDS, retry_after)
             print(f"[{name}] Waiting {wait:g}s, then retrying.", flush=True)
+            checkpoint()
             time.sleep(wait)
 
 
@@ -450,7 +491,7 @@ def process_destination(name, destination, source_listings, state, save_callback
         seen = bootstrap_seen(source_listings)
         for listing in backfill:
             seen -= listing_fingerprints(listing)
-        state["destinations"][name] = {"seen": seen, "absent": {}}
+        state["destinations"][name] = {"seen": seen}
         save_callback()
         if not backfill:
             print(f"[{name}] Bootstrap: marked existing listings as seen, posted nothing.")
@@ -509,9 +550,14 @@ def process_destination(name, destination, source_listings, state, save_callback
     had_client_error = False
     waits_left = MAX_RATE_LIMIT_WAITS
 
-    for index, batch in enumerate(chunked(postable, EMBEDS_PER_MESSAGE)):
-        if index:
+    batches = chunked(postable, EMBEDS_PER_MESSAGE)
+    first = True
+
+    while batches:
+        batch = batches.pop(0)
+        if not first:
             time.sleep(SECONDS_BETWEEN_MESSAGES)
+        first = False
         batch_ids = [listing["id"] for listing in batch]
         batch_seen = set().union(*(listing_fingerprints(listing) for listing in batch))
         try:
@@ -519,6 +565,11 @@ def process_destination(name, destination, source_listings, state, save_callback
             waits_left = post_with_retry(name, destination, auth, embeds, waits_left)
         except requests.RequestException as exc:
             status = _status_code(exc)
+            if status == 400 and len(batch) > 1:
+                # One bad listing fails the whole message; resend one by one
+                # so only the bad one is dropped.
+                batches[:0] = [[listing] for listing in batch]
+                continue
             if status == 400:
                 print(
                     f"[{name}] Discord rejected a batch with HTTP {status}; dropping "
@@ -569,14 +620,6 @@ def main():
 
     sources_complete = not failed_sources
 
-    if sources_complete:
-        today = int(time.time() // 86400)
-        for name, dest_state in state["destinations"].items():
-            forgotten = forget_absent(dest_state, source_listings, today)
-            if forgotten:
-                print(f"[{name}] Forgot {forgotten} entries for listings long gone from the sources.")
-        save_callback()
-
     all_ok = True
     for destination in DESTINATIONS:
         name = destination["name"]
@@ -591,6 +634,7 @@ def main():
             print(f"[{name}] Unexpected error: {type(exc).__name__}", file=sys.stderr)
             ok = False
         all_ok = all_ok and ok
+        checkpoint()
 
     sys.exit(0 if all_ok else 1)
 
