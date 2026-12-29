@@ -172,7 +172,7 @@ def drop_known_jobs(listings, source_listings, seen, resolved):
     posted_keys = {
         job_key(listing, resolved)
         for listing in source_listings
-        if fingerprint(listing.get("id")) in seen
+        if fingerprint(listing.get("id")) in seen and validate_listing(listing) is None
     }
     kept = {}
     repeats = []
@@ -197,7 +197,7 @@ def bootstrap_seen(source_listings):
     return seen
 
 
-def select_backfill(source_listings, count, now=None):
+def select_backfill(source_listings, count, now=None, resolved=None):
     """The `count` newest postable listings, one per distinct job.
 
     Drawn from the same rules as a normal run (recent, open, valid), so
@@ -209,7 +209,7 @@ def select_backfill(source_listings, count, now=None):
     for listing in reversed(find_new_listings(source_listings, set(), now=now)):
         if len(chosen) >= count:
             break
-        key = dedup_key(listing)
+        key = job_key(listing, resolved)
         if key in seen_keys or validate_listing(listing) is not None:
             continue
         seen_keys.add(key)
@@ -460,7 +460,7 @@ def process_destination(name, destination, source_listings, state, save_callback
         if not sources_complete:
             print(f"[{name}] Deferring bootstrap: not all sources fetched successfully this run.")
             return True
-        backfill = select_backfill(source_listings, destination.get("backfill", 0), now=now)
+        backfill = select_backfill(source_listings, destination.get("backfill", 0), now=now, resolved=resolved)
         seen = bootstrap_seen(source_listings)
         # Also leave the other source's copy of each chosen job unmarked, or
         # the chosen one would look already posted.
@@ -522,7 +522,12 @@ def process_destination(name, destination, source_listings, state, save_callback
             dest_state["seen"] |= listing_fingerprints(listing)
         save_callback()
 
-    postable, repeats = drop_known_jobs(postable, source_listings, dest_state["seen"], resolved)
+    try:
+        postable, repeats = drop_known_jobs(postable, source_listings, dest_state["seen"], resolved)
+    except Exception as exc:
+        # Posting a repeat is better than posting nothing.
+        print(f"[{name}] Could not match jobs across sources: {type(exc).__name__}", file=sys.stderr)
+        repeats = []
     marks = {
         id(listing): listing_fingerprints(listing) | {fingerprint(job_key(listing, resolved))}
         for listing in postable
@@ -535,8 +540,8 @@ def process_destination(name, destination, source_listings, state, save_callback
         dest_state["seen"] |= already_posted
         save_callback()
     # Link straight to the employer instead of through the short link.
-    marks_by_id = {listing["id"]: marks[id(listing)] for listing in postable}
-    postable = [{**listing, "url": resolved.get(listing["id"], listing["url"])} for listing in postable]
+    marks_by_id = {str(listing["id"]): marks[id(listing)] for listing in postable}
+    postable = [{**listing, "url": resolved.get(str(listing["id"]), listing["url"])} for listing in postable]
 
     posted_count = 0
     dropped_count = 0
@@ -554,7 +559,7 @@ def process_destination(name, destination, source_listings, state, save_callback
         first = False
         listings = [listing for group in batch for listing in group]
         batch_ids = [listing["id"] for listing in listings]
-        batch_seen = set().union(*(marks_by_id[listing["id"]] for listing in listings))
+        batch_seen = set().union(*(marks_by_id[str(listing["id"])] for listing in listings))
         try:
             embeds = [format_embed(group) for group in batch]
             post_with_retry(name, destination, auth, embeds, budget)

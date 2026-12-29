@@ -116,9 +116,9 @@ def _detail_list(listing):
 
 
 def _shared_details(listings):
-    """Details true of every listing that states any."""
-    stated = [parts for parts in map(_detail_list, listings) if parts]
-    return [part for part in stated[0] if all(part in other for other in stated)] if stated else []
+    """Details that every one of these listings states."""
+    first, *others = map(_detail_list, listings)
+    return [part for part in first if all(part in other for other in others)]
 
 
 def _details(listings):

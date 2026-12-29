@@ -57,3 +57,48 @@ def test_bad_redirects_are_ignored_and_an_outage_stops_early(monkeypatch, target
     calls = _redirects(monkeypatch, lambda url: target)
     assert resolve_short_links([job("https://go.vansh.nyc/q", id=str(n)) for n in range(50)]) == {}
     assert len(calls) == 3
+
+
+def test_unnumbered_page_needs_the_same_company_too():
+    one, other = job("https://x.co/careers"), job("https://x.co/careers")
+    one["company_name"], other["company_name"] = "A", "B"
+    assert job_key(one) != job_key(other)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"id": ["x"], "url": "https://x.co/12345"},
+        {"id": {}, "url": "https://x.co/?q=\ud83d"},
+        {"id": "a", "url": "https://[bad/?q=\ud83d"},
+        {"id": None, "url": None, "title": None},
+        {},
+    ],
+)
+def test_job_key_never_raises(bad):
+    assert isinstance(job_key(bad, {"a": "https://x.co/1"}), str)
+
+
+def test_a_page_many_jobs_lead_to_is_not_trusted(monkeypatch):
+    _redirects(monkeypatch, lambda url: "https://x.co/notice/2027")
+    listings = [job("https://go.vansh.nyc/q", title=f"Job {n}", id=str(n)) for n in range(5)]
+    assert resolve_short_links(listings) == {}
+
+
+def test_redirect_back_to_the_short_link_site_is_ignored(monkeypatch):
+    _redirects(monkeypatch, lambda url: "https://go.vansh.nyc/12345")
+    assert resolve_short_links([job("https://go.vansh.nyc/q")]) == {}
+
+
+def test_a_success_resets_the_failure_count(monkeypatch):
+    calls = _redirects(monkeypatch, lambda url: "https://x.co/" + url[-5:] if url.endswith("0") else None)
+    listings = [job(f"https://go.vansh.nyc/{10000 + n}", id=str(n)) for n in (1, 2, 10, 3, 4, 20)]
+    assert set(resolve_short_links(listings)) == {"10", "20"} and len(calls) == 6
+
+
+def test_a_slow_site_stops_being_asked(monkeypatch):
+    clock = iter(range(0, 10_000, 25))
+    monkeypatch.setattr("job_match.time.monotonic", lambda: next(clock))
+    calls = _redirects(monkeypatch, lambda url: "https://x.co/" + url[-5:])
+    resolve_short_links([job(f"https://go.vansh.nyc/{10000 + n}", id=str(n)) for n in range(50)])
+    assert len(calls) == 2

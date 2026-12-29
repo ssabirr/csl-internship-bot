@@ -802,6 +802,9 @@ def test_job_in_both_sources_is_posted_once_with_the_detailed_copy(monkeypatch):
     state = {"destinations": {"gsu": {"seen": set()}}}
     ok, text = _post_all(monkeypatch, [short, direct], state, now, resolved)
     assert ok and "Software" in text and "www.jobs.co" not in text
+    # Alone, the short-linked copy links straight to the employer.
+    alone = _post_all(monkeypatch, [short], {"destinations": {"gsu": {"seen": set()}}}, now, resolved)[1]
+    assert "https://www.jobs.co/apply/123451" in alone and "go.vansh.nyc" not in alone
     assert listing_fingerprints(short) | listing_fingerprints(direct) <= state["destinations"]["gsu"]["seen"]
 
 
@@ -883,3 +886,60 @@ def test_every_listing_in_a_group_is_marked_seen(monkeypatch):
     assert len(sent) == 1 and len(sent[0]) == 1
     for listing in listings:
         assert listing_fingerprints(listing) <= state["destinations"]["gsu"]["seen"]
+
+
+@pytest.mark.parametrize("bad", [{"id": ["x"]}, {"id": {"a": 1}}, {"url": "https://x.co/?q=\ud83d"}])
+def test_one_odd_listing_does_not_stop_the_others(monkeypatch, bad):
+    now = int(time.time())
+    good = _distinct_listing(1, now)
+    state = {"destinations": {"gsu": {"seen": listing_fingerprints(bad)}}}
+    ok, text = _post_all(monkeypatch, [{**_distinct_listing(2, now), **bad}, good], state, now, {})
+    assert ok and "https://example.com/job/1" in text
+
+
+def test_posting_continues_if_matching_breaks(monkeypatch):
+    now = int(time.time())
+
+    def broken(*args):
+        raise RuntimeError()
+
+    monkeypatch.setattr("check_internships.drop_known_jobs", broken)
+    state = {"destinations": {"gsu": {"seen": set()}}}
+    assert "job/1" in _post_all(monkeypatch, [_distinct_listing(1, now)], state, now, {})[1]
+
+
+def test_invalid_copy_does_not_hide_the_valid_one(monkeypatch):
+    now = int(time.time())
+    direct, short, resolved = _pair(now)
+    direct["title"] = " "
+    state = {"destinations": {"gsu": {"seen": listing_fingerprints(direct)}}}
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved)[1]
+
+
+def test_backfill_counts_jobs_not_copies(monkeypatch):
+    now = int(time.time())
+    listings, resolved = [], {}
+    for n in range(1, 41):
+        direct, short, link = _pair(now, n)
+        listings += [direct, short]
+        resolved.update(link)
+    monkeypatch.setitem(BOT, "backfill", 30)
+    text = _post_all(monkeypatch, listings, {"destinations": {}}, now, resolved)[1]
+    assert text.count("Apply here") == 30
+
+
+def test_listing_without_a_web_address_is_rejected():
+    assert validate_listing({**_listing("a"), "url": "www.example.com"}) is not None
+
+
+def test_run_survives_a_crash_while_resolving_links(monkeypatch, tmp_path):
+    import check_internships as ci
+
+    called = []
+    monkeypatch.setattr(ci, "STATE_PATH", str(tmp_path / "posted.json"))
+    monkeypatch.setattr(ci, "fetch_all_sources", lambda sources: ([], []))
+    monkeypatch.setattr(ci, "resolve_short_links", lambda listings: 1 / 0)
+    monkeypatch.setattr(ci, "process_destination", lambda name, *a, **k: called.append(name) or True)
+    with pytest.raises(SystemExit) as result:
+        ci.main()
+    assert result.value.code == 0 and called == ["gsu", "icna", "hub"]

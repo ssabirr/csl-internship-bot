@@ -116,19 +116,23 @@ def test_details_that_differ_are_shown_on_their_own_link():
     listings = [
         job(1, category="Quant", terms=["Summer 2027"], degrees=["PhD"]),
         job(2, category="Quant", terms=["Summer 2027"], degrees=["Master's"]),
-        job(3),
     ]
     description = format_embed(listings)["description"]
     assert "📈 Quant · Summer 2027\n" in description
     assert (
         "**Apply:**\n• [Austin, TX](https://example.com/1) · PhD\n"
-        "• [Austin, TX #2](https://example.com/2) · Master's\n"
-        "• [Austin, TX #3](https://example.com/3)" in description
+        "• [Austin, TX #2](https://example.com/2) · Master's" in description
     )
+    # An opening that states nothing must not seem to share the others' details.
+    description = format_embed([*listings, job(3)])["description"]
+    assert "• [Austin, TX](https://example.com/1) · 📈 Quant · Summer 2027 · PhD\n" in description
+    assert description.endswith("• [Austin, TX #3](https://example.com/3)")
 
 
 def test_group_uses_its_newest_date_and_most_common_color():
     listings = [job(1, category="Hardware"), job(50, category="Software Engineering"), job(9, category="Software")]
+    groups = group_listings([job(30, company="Other"), *listings])
+    assert [group[0]["company_name"] for group in groups] == ["Other", "Acme"]
     embed = format_embed(listings)
     assert embed["color"] == FIELDS["software"][2]
     assert embed["timestamp"] == format_embed([listings[1]])["timestamp"]
