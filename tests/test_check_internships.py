@@ -1015,3 +1015,17 @@ def test_opening_seen_on_one_board_is_not_reposted_from_another(monkeypatch):
     second = _greenhouse_job(2, now, 1, opening="greenhouse-opening|7|x|y")
     assert _post_all(monkeypatch, [first], state, now, {})[1]
     assert _post_all(monkeypatch, [second], state, now, {}) == (True, "")
+
+def test_main_applies_the_catch_up_days(monkeypatch, tmp_path):
+    import check_internships as ci
+
+    received = []
+    job = _greenhouse_job(1, int(time.time()), 12)
+    monkeypatch.setenv("GEORGIA_DAYS", "14")
+    monkeypatch.setattr(ci, "STATE_PATH", str(tmp_path / "posted.json"))
+    monkeypatch.setattr(ci, "fetch_all_sources", lambda sources: ([], []))
+    monkeypatch.setattr(ci, "fetch_greenhouse", lambda listings: [job])
+    monkeypatch.setattr(ci, "process_destination", lambda name, dest, src, *a, **k: received.append(src) or True)
+    with pytest.raises(SystemExit):
+        ci.main()
+    assert received[0][0]["catch_up_seconds"] == 14 * 86400

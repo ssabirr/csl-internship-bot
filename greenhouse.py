@@ -54,8 +54,11 @@ STATES = (
     "PA RI SC SD TN TX UT VT VA WA WV WI WY DC"
 ).split() + ["New Hampshire", "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota"]
 STATES += ["Chicago", "NYC", "SF", "San Francisco", "Rhode Island", "South Carolina", "South Dakota", "West Virginia"]
-UNITED_STATES = re.compile(r"\b(US|USA|United States|" + "|".join(STATES) + r")\b|\bU\.S\.")
-NOT_US = re.compile(r"\bnon-?\s?(U\.?S|remote)\b|\b(outside|except|Canada|Ontario|Toronto|Tel Aviv|Israel|Bogot[aá]|Colombia)\b", re.IGNORECASE)
+COUNTRY = r"\b(US|USA|United States)\b|\bU\.S\."
+NAMES_COUNTRY = re.compile(COUNTRY)
+UNITED_STATES = re.compile(COUNTRY + r"|, OR\b|\b(" + "|".join(STATES) + r")\b")
+NOT_US = re.compile(r"\bnon-?\s?(U\.?S|remote)\b|\b(outside|except)\b", re.IGNORECASE)
+ABROAD = re.compile(r"\b(Canada|Ontario|Toronto|Tel Aviv|Israel|Bogot[aá]|Colombia)\b", re.IGNORECASE)
 FILLER = re.compile(r"\b(remote|fully|flexible|or|in|the)\b|[^A-Za-z]", re.IGNORECASE)
 
 
@@ -89,6 +92,10 @@ def boards_for_this_hour(names, now):
 
 def _is_us_remote(location, all_locations):
     if not REMOTE.search(location) or NOT_US.search(location) or re.search("hybrid", location, re.IGNORECASE):
+        return False
+    if NAMES_COUNTRY.search(location):
+        return True
+    if ABROAD.search(location):
         return False
     if UNITED_STATES.search(location):
         return True

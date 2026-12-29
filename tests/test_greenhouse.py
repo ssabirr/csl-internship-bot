@@ -87,6 +87,8 @@ def test_only_student_internships(title, wanted):
         ("London; Remote", False),
         ("Remote (non-US)", False),
         ("Remote - Ontario, CA", False),
+        ("Remote (United States | Canada)", True),
+        ("Portland, OR (Remote)", True),
         ("London OR Remote", False),
         ("Non-remote, United States", False),
         ("999 West Georgia, Vancouver, BC", False),

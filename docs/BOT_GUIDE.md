@@ -126,7 +126,7 @@ The bot's Discord token is a GitHub Actions secret named `DISCORD_BOT_TOKEN`. Ne
 
 **Run it now:** GitHub > Actions > *Check for new internships* > Run workflow.
 
-**Catch up on older Georgia jobs:** do the same, but first type a number of days (1 to 60) in the box. That run also posts Georgia jobs from Greenhouse up to that old. It skips jobs already posted, and later runs go back to the 5-day limit.
+**Catch up on older Georgia jobs:** do the same, but first type a number of days (1 to 60) in the box. That run also posts Georgia jobs from Greenhouse up to that old. It skips jobs already posted, and later runs go back to the 5-day limit. If the run fails partway, start it again with the same number to post the rest.
 
 **Add a server**
 1. Invite the bot with View Channels, Send Messages and Embed Links.
