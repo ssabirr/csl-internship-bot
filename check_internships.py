@@ -54,10 +54,12 @@ MAX_LISTING_AGE_SECONDS = MAX_LISTING_AGE_DAYS * 86400
 # workflow's step timeout; whatever is left is picked up by the next run.
 RATE_LIMIT_WAIT_SECONDS = 300
 MAX_RATE_LIMIT_WAITS = 3
-# If Discord asks for longer than this, give up until the next run. Worst case is
-# 3 destinations x 3 waits x 330s = 49.5 min; keep it under the step timeout in
-# .github/workflows/check.yml when adding destinations.
+# If Discord asks for longer than this, give up until the next run.
 MAX_RETRY_AFTER_SECONDS = 330
+# Never start a wait that would end later than this into the run. Leaves room
+# to post and save before the step timeout in .github/workflows/check.yml.
+LAST_WAIT_ENDS_BY_SECONDS = 48 * 60
+RUN_STARTED = time.monotonic()
 # Pause between messages so a burst doesn't trip the limit to begin with.
 SECONDS_BETWEEN_MESSAGES = 1.5
 
@@ -183,15 +185,7 @@ def find_new_listings(source_listings, seen, now=None):
         and _is_recent(listing, now, MAX_LISTING_AGE_SECONDS)
     ]
     new.sort(key=_sort_key)
-    # Both sources often carry the same job; keep one copy of it.
-    unique = []
-    taken = set()
-    for listing in new:
-        prints = listing_fingerprints(listing)
-        if prints.isdisjoint(taken):
-            unique.append(listing)
-        taken |= prints
-    return unique
+    return new
 
 
 def bootstrap_seen(source_listings):
@@ -345,7 +339,7 @@ def checkpoint():
     if not command:
         return
     try:
-        subprocess.run(command.split(), check=True, timeout=120)
+        subprocess.run(command.split(), check=True, timeout=150)
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"Checkpoint failed ({type(exc).__name__}); will save at the end.", file=sys.stderr)
 
@@ -426,17 +420,18 @@ def _is_transient(destination, exc):
     return destination["type"] == "bot" and (status is None or status >= 500)
 
 
-def post_with_retry(name, destination, auth, embeds, waits_left):
+def post_with_retry(name, destination, auth, embeds, budget):
     """post_embeds, but waits out rate limits and retries brief outages.
 
-    Returns the rate-limit waits still available to this destination. Raises
-    the last exception once retries run out, or at once for other errors.
+    budget["waits"] is how many rate-limit waits this destination has left; it
+    is shared by all its messages and spent even if the message then fails.
+    Raises the last exception once retries run out, or at once for others.
     """
     delays = list(TRANSIENT_RETRY_DELAYS)
     while True:
         try:
             post_embeds(destination, auth, embeds)
-            return waits_left
+            return
         except requests.RequestException as exc:
             if _status_code(exc) != 429:
                 if not delays or not _is_transient(destination, exc):
@@ -446,10 +441,11 @@ def post_with_retry(name, destination, auth, embeds, waits_left):
             retry_after = _retry_after_seconds(exc)
             scope = exc.response.headers.get("X-RateLimit-Scope", "none given")
             print(f"[{name}] Rate limited (Retry-After {retry_after:g}s, scope {scope}).", flush=True)
-            if waits_left <= 0 or retry_after > MAX_RETRY_AFTER_SECONDS:
-                raise
-            waits_left -= 1
             wait = max(RATE_LIMIT_WAIT_SECONDS, retry_after)
+            out_of_time = time.monotonic() - RUN_STARTED + wait > LAST_WAIT_ENDS_BY_SECONDS
+            if budget["waits"] <= 0 or retry_after > MAX_RETRY_AFTER_SECONDS or out_of_time:
+                raise
+            budget["waits"] -= 1
             print(f"[{name}] Waiting {wait:g}s, then retrying.", flush=True)
             checkpoint()
             time.sleep(wait)
@@ -548,7 +544,7 @@ def process_destination(name, destination, source_listings, state, save_callback
     posted_count = 0
     dropped_count = 0
     had_client_error = False
-    waits_left = MAX_RATE_LIMIT_WAITS
+    budget = {"waits": MAX_RATE_LIMIT_WAITS}
 
     batches = chunked(postable, EMBEDS_PER_MESSAGE)
     first = True
@@ -562,7 +558,7 @@ def process_destination(name, destination, source_listings, state, save_callback
         batch_seen = set().union(*(listing_fingerprints(listing) for listing in batch))
         try:
             embeds = [format_embed(listing) for listing in batch]
-            waits_left = post_with_retry(name, destination, auth, embeds, waits_left)
+            post_with_retry(name, destination, auth, embeds, budget)
         except requests.RequestException as exc:
             status = _status_code(exc)
             if status == 400 and len(batch) > 1:

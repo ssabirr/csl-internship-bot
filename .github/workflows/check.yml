@@ -35,7 +35,7 @@ jobs:
       - run: pip install -r requirements.txt
 
       # Shorter than the job's timeout, so the commit step below always gets to
-      # run. Must exceed the longest possible rate-limit waiting.
+      # run. Must stay well above LAST_WAIT_ENDS_BY_SECONDS in the script.
       - name: Run check
         timeout-minutes: 55
         env:

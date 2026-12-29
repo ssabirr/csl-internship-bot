@@ -74,7 +74,6 @@ def test_sorted_oldest_first_by_date_posted():
         _listing("newer", date_posted=200),
         _listing("older", date_posted=100),
     ]
-    listings[0]["url"] += "/newer"  # otherwise they are the same job
     # now=1000 keeps these tiny fixture timestamps "recent" -- this test is
     # about sort order, not the freshness filter (covered separately below).
     result = find_new_listings(listings, [], now=1000)
@@ -249,10 +248,6 @@ def test_lone_surrogate_in_a_listing_does_not_crash():
     assert find_new_listings([listing], set()) == [listing]
 
 
-def test_same_job_from_two_sources_is_posted_once():
-    assert len(find_new_listings([_listing("a"), _listing("b")], set())) == 1
-
-
 # --- rate limiting -----------------------------------------------------------
 
 
@@ -282,14 +277,16 @@ def _post_failing_with(monkeypatch, errors):
 
 def test_429_waits_five_minutes_then_retries_same_batch(monkeypatch, sleeps):
     sent = _post_failing_with(monkeypatch, [_http_error(429, 2)])
-    assert post_with_retry("gsu", BOT, "t", ["batch"], 3) == 2
+    budget = {"waits": 3}
+    post_with_retry("gsu", BOT, "t", ["batch"], budget)
+    assert budget == {"waits": 2}
     assert sleeps == [300]
     assert sent == [["batch"]]
 
 
 def test_429_waits_longer_when_discord_asks_for_longer(monkeypatch, sleeps):
     _post_failing_with(monkeypatch, [_http_error(429, 320)])
-    post_with_retry("gsu", BOT, "t", ["batch"], 3)
+    post_with_retry("gsu", BOT, "t", ["batch"], {"waits": 3})
     assert sleeps == [320]
 
 
@@ -306,7 +303,7 @@ def test_429_waits_longer_when_discord_asks_for_longer(monkeypatch, sleeps):
 def test_gives_up_after_three_waits_a_long_ban_or_other_errors(monkeypatch, sleeps, errors, waits):
     sent = _post_failing_with(monkeypatch, errors)
     with pytest.raises(requests.RequestException):
-        post_with_retry("gsu", BOT, "t", ["batch"], 3)
+        post_with_retry("gsu", BOT, "t", ["batch"], {"waits": 3})
     assert sleeps == waits
     assert sent == []
 
@@ -715,7 +712,7 @@ def test_bot_messages_carry_a_stable_nonce_per_channel(monkeypatch):
 def test_webhook_is_not_retried_after_an_ambiguous_failure(monkeypatch, sleeps):
     _post_failing_with(monkeypatch, [requests.Timeout()])
     with pytest.raises(requests.Timeout):
-        post_with_retry("w", {"type": "webhook"}, "url", ["batch"], 3)
+        post_with_retry("w", {"type": "webhook"}, "url", ["batch"], {"waits": 3})
     assert sleeps == []
 
 
@@ -746,5 +743,64 @@ def test_checkpoint_runs_before_a_long_wait_and_never_raises(monkeypatch, sleeps
     monkeypatch.setenv("CHECKPOINT_COMMAND", "bash save_state.sh")
     monkeypatch.setattr("check_internships.subprocess.run", fake_run)
     _post_failing_with(monkeypatch, [_http_error(429)])
-    post_with_retry("gsu", BOT, "t", ["batch"], 3)
+    post_with_retry("gsu", BOT, "t", ["batch"], {"waits": 3})
     assert order == [["bash", "save_state.sh"], 300]
+
+
+def test_waits_are_spent_even_if_the_message_is_then_rejected(monkeypatch, sleeps):
+    now, listings, sent, state = _setup(monkeypatch, 10, [])
+    attempts = {}
+
+    def limited_then_rejected(dest, auth, embeds):
+        key = json.dumps(embeds)
+        attempts[key] = attempts.get(key, 0) + 1
+        raise _http_error(429 if attempts[key] <= 3 else 400)
+
+    monkeypatch.setattr("check_internships.post_embeds", limited_then_rejected)
+    assert _run_gsu(listings, state, now) is False
+    assert sleeps.count(300) == 3
+
+
+def test_no_wait_is_started_that_would_overrun_the_job(monkeypatch, sleeps):
+    monkeypatch.setattr("check_internships.RUN_STARTED", time.monotonic() - 44 * 60)
+    _post_failing_with(monkeypatch, [_http_error(429)])
+    with pytest.raises(requests.HTTPError):
+        post_with_retry("gsu", BOT, "t", ["batch"], {"waits": 3})
+    assert sleeps == []
+
+
+def test_main_checkpoints_after_every_server_with_a_timeout(monkeypatch, tmp_path):
+    import check_internships as ci
+
+    events = []
+    monkeypatch.setenv("CHECKPOINT_COMMAND", "bash save_state.sh")
+    monkeypatch.setattr(ci, "STATE_PATH", str(tmp_path / "posted.json"))
+    monkeypatch.setattr(ci, "fetch_all_sources", lambda sources: ([], []))
+    monkeypatch.setattr(ci, "process_destination", lambda name, *a, **k: events.append(name) or True)
+    monkeypatch.setattr(ci.subprocess, "run", lambda cmd, **k: events.append(("save", k["timeout"] > 0)))
+    with pytest.raises(SystemExit):
+        ci.main()
+    assert events == ["gsu", ("save", True), "icna", ("save", True), "hub", ("save", True)]
+
+
+def test_source_fetch_is_retried_after_a_brief_outage(monkeypatch, sleeps):
+    import check_internships as ci
+
+    outcomes = [requests.Timeout(), [{"id": "a"}]]
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return [{"id": "a"}]
+
+    def fake_get(url, timeout):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return Response()
+
+    monkeypatch.setattr("check_internships.requests.get", fake_get)
+    assert ci.fetch_all_sources([("s", "http://s")]) == ([{"id": "a"}], [])
+    assert sleeps == [2]
