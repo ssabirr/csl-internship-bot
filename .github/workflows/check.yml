@@ -2,7 +2,9 @@ name: Check for new internships
 
 on:
   schedule:
-    - cron: "0 * * * *"
+    # Hourly, but off minute 0: that's GitHub's busiest moment, when scheduled
+    # runs are most likely to be delayed or dropped.
+    - cron: "17 * * * *"
   workflow_dispatch: {}
 
 permissions:
@@ -17,9 +19,14 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 65
     steps:
+      # Branch tip, not the commit this run was created for: a run that queued
+      # behind another would otherwise start from an outdated posted.json and
+      # post the same listings again.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - uses: actions/setup-python@v5
         with:
@@ -27,9 +34,13 @@ jobs:
 
       - run: pip install -r requirements.txt
 
+      # Shorter than the job's timeout, so the commit step below always gets to
+      # run. Must stay well above LAST_WAIT_ENDS_BY_SECONDS in the script.
       - name: Run check
+        timeout-minutes: 55
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          CHECKPOINT_COMMAND: bash save_state.sh
         run: python check_internships.py
 
       # Runs even when the script exits non-zero: batches that did post are
@@ -37,9 +48,4 @@ jobs:
       # the next run would repost them.
       - name: Commit updated posted.json
         if: always()
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add posted.json
-          git diff --staged --quiet || git commit -m "chore: update posted listings"
-          git push
+        run: bash save_state.sh

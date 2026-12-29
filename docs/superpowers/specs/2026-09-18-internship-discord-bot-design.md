@@ -436,3 +436,21 @@ needed to any other destination's config or state.
   that account being banned. Recommended alternative if revisited:
   ask the content creator to forward posts directly (e.g. to a
   webhook) rather than build a scraper.
+
+## Reliability (2026-12-29)
+
+This section supersedes anything above that conflicts with it.
+
+- **Rate limits:** on HTTP 429 the bot waits 5 minutes (longer if Discord
+  asks, up to 330s) and retries, at most 3 times per server per run. No wait
+  may end later than 48 minutes into the run. Anything left goes out on the
+  next run.
+- **Schedule:** hourly at minute 17. GitHub delays or drops many scheduled
+  runs, so the actual gap is longer.
+- **State:** `posted.json` stores 16-character fingerprints of ids and dedup
+  keys, per server. Entries are never pruned: sources do bring listings back
+  months later with a fresh date, and a forgotten one would be reposted.
+- **Saving:** `save_state.sh` commits and pushes after each server, before
+  each long wait, and at the end of the job, rebasing if the push is rejected.
+- **Brief outages:** source fetches and bot messages are retried; a nonce
+  stops Discord from posting a retried message twice.

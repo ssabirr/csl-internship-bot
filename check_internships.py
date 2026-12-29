@@ -1,6 +1,8 @@
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
+import subprocess
 import sys
 import time
 import requests
@@ -46,6 +48,23 @@ CORRUPTION_GUARD_THRESHOLD = 1000
 # data, or a listing this bot simply hadn't seen yet) shows up as "new".
 MAX_LISTING_AGE_DAYS = 5
 MAX_LISTING_AGE_SECONDS = MAX_LISTING_AGE_DAYS * 86400
+
+# When Discord rate-limits us (HTTP 429), wait this long and retry the same
+# batch. Waits are capped per destination so a run always ends inside the
+# workflow's step timeout; whatever is left is picked up by the next run.
+RATE_LIMIT_WAIT_SECONDS = 300
+MAX_RATE_LIMIT_WAITS = 3
+# If Discord asks for longer than this, give up until the next run.
+MAX_RETRY_AFTER_SECONDS = 330
+# Never start a wait that would end later than this into the run. Leaves room
+# to post and save before the step timeout in .github/workflows/check.yml.
+LAST_WAIT_ENDS_BY_SECONDS = 48 * 60
+RUN_STARTED = time.monotonic()
+# Pause between messages so a burst doesn't trip the limit to begin with.
+SECONDS_BETWEEN_MESSAGES = 1.5
+
+# Short pauses before retrying a brief outage (5xx, timeout, dropped connection).
+TRANSIENT_RETRY_DELAYS = (2, 5, 10)
 
 REQUIRED_FIELDS = ("id", "title", "url", "date_posted", "company_name")
 MARKDOWN_SPECIAL_CHARS = "*_~`|>[]()"
@@ -134,6 +153,15 @@ def dedup_key(listing):
     return f"{company}|{title}|{url}"
 
 
+def fingerprint(value):
+    """Short stable stand-in for an id or dedup key, to keep state small."""
+    return hashlib.sha256(str(value).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def listing_fingerprints(listing):
+    return {fingerprint(listing.get("id")), fingerprint(dedup_key(listing))}
+
+
 def _is_recent(listing, now, max_age_seconds):
     """True unless date_posted is a valid timestamp older than the cutoff.
 
@@ -146,31 +174,27 @@ def _is_recent(listing, now, max_age_seconds):
     return (now - date_posted) <= max_age_seconds
 
 
-def find_new_listings(source_listings, posted_ids, posted_keys=(), now=None):
+def find_new_listings(source_listings, seen, now=None):
     if now is None:
         now = time.time()
-    posted_ids = set(posted_ids)
-    posted_keys = set(posted_keys)
     new = [
         listing
         for listing in source_listings
         if _is_postable(listing)
-        and listing.get("id") not in posted_ids
-        and dedup_key(listing) not in posted_keys
+        and listing_fingerprints(listing).isdisjoint(seen)
         and _is_recent(listing, now, MAX_LISTING_AGE_SECONDS)
     ]
     new.sort(key=_sort_key)
     return new
 
 
-def bootstrap_posted_ids(source_listings):
-    return [listing["id"] for listing in source_listings if _is_postable(listing)]
-
-
-def bootstrap_posted_keys(source_listings):
-    return list(
-        {dedup_key(listing) for listing in source_listings if _is_postable(listing)}
-    )
+def bootstrap_seen(source_listings):
+    """Fingerprints of every open listing, so none of them count as new."""
+    seen = set()
+    for listing in source_listings:
+        if _is_postable(listing):
+            seen |= listing_fingerprints(listing)
+    return seen
 
 
 def select_backfill(source_listings, count, now=None):
@@ -182,7 +206,7 @@ def select_backfill(source_listings, count, now=None):
     """
     chosen = []
     seen_keys = set()
-    for listing in reversed(find_new_listings(source_listings, [], now=now)):
+    for listing in reversed(find_new_listings(source_listings, set(), now=now)):
         if len(chosen) >= count:
             break
         key = dedup_key(listing)
@@ -218,9 +242,23 @@ def format_embed(listing):
 
 
 def fetch_source_listings(url):
-    response = requests.get(url, timeout=30)
-    response.raise_for_status()
-    return response.json()
+    """Fetch one source, retrying brief failures.
+
+    An empty or non-list response raises ValueError: it means the source is
+    broken, and must not be mistaken for "no internships exist".
+    """
+    for delay in (*TRANSIENT_RETRY_DELAYS, None):
+        try:
+            response = requests.get(url, timeout=30)
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, list) or not data:
+                raise ValueError("source is empty or not a list")
+            return [listing for listing in data if isinstance(listing, dict)]
+        except (requests.RequestException, ValueError):
+            if delay is None:
+                raise
+            time.sleep(delay)
 
 
 def fetch_all_sources(sources):
@@ -241,41 +279,69 @@ def fetch_all_sources(sources):
     return combined, failed
 
 
-def load_state(path):
-    """Load per-destination state, migrating older formats.
+def _from_ids_and_keys(data):
+    values = [*data.get("ids", []), *data.get("keys", [])]
+    return {"seen": {fingerprint(value) for value in values}}
 
-    Returns {"destinations": {name: {"ids": [...], "keys": [...]}, ...}},
-    or None if the file doesn't exist (first run ever). Pre-existing
-    posted.json files from before this format existed are migrated into
-    destinations.gsu: either a plain JSON array of ID strings (the oldest
-    format), or the flat {"ids": [...], "keys": [...]} format (used
-    before multi-destination support). Neither loses any tracked data.
+
+def load_state(path):
+    """Load per-destination state, migrating every older format losslessly.
+
+    Returns {"destinations": {name: {"seen": set}}}, or None if the file
+    doesn't exist (first run ever). "seen" holds fingerprints of handled ids
+    and dedup keys. Entries are never pruned: sources do bring listings back
+    with a fresh date months later, and forgetting one would repost it.
+    Older formats: a plain list of
+    ids, a flat {"ids", "keys"} dict (both predate multiple destinations, so
+    they belong to gsu), and {"ids", "keys"} per destination.
     """
     if not os.path.exists(path):
         return None
     with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
     if isinstance(data, list):
-        return {"destinations": {"gsu": {"ids": data, "keys": []}}}
-    if "destinations" in data:
-        return data
-    return {
-        "destinations": {
-            "gsu": {"ids": data.get("ids", []), "keys": data.get("keys", [])}
-        }
-    }
+        data = {"ids": data}
+    if "destinations" not in data:
+        data = {"destinations": {"gsu": data}}
+    destinations = {}
+    for name, dest in data["destinations"].items():
+        if "seen" in dest:
+            destinations[name] = {"seen": set(dest["seen"])}
+        else:
+            destinations[name] = _from_ids_and_keys(dest)
+    return {"destinations": destinations}
 
 
 def save_state(path, state):
-    serializable = {"destinations": {}}
-    for name, dest_state in state["destinations"].items():
-        serializable["destinations"][name] = {
-            "ids": sorted(dest_state["ids"]),
-            "keys": sorted(dest_state["keys"]),
+    serializable = {
+        "destinations": {
+            name: {"seen": sorted(dest["seen"])}
+            for name, dest in state["destinations"].items()
         }
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(serializable, f, indent=2)
+    }
+    # Write then swap, so being killed mid-write can't leave a truncated file.
+    temp_path = f"{path}.tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        # One entry per line (no indent) keeps git's stored deltas small.
+        json.dump(serializable, f, indent=0)
         f.write("\n")
+    os.replace(temp_path, path)
+
+
+def checkpoint():
+    """Push posted.json now, if the workflow configured how.
+
+    Called before long waits and after each destination, so a run that dies
+    later loses little. Failure is not fatal: the workflow saves again at the
+    end of the job.
+    """
+    command = os.environ.get("CHECKPOINT_COMMAND")
+    if not command:
+        return
+    try:
+        subprocess.run(command.split(), check=True, timeout=150)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Checkpoint failed ({type(exc).__name__}); will save at the end.", file=sys.stderr)
 
 
 DESTINATIONS = [
@@ -299,6 +365,12 @@ def _resolve_auth(destination):
     raise ValueError(f"Unknown destination type: {destination['type']!r}")
 
 
+def _nonce(destination, embeds):
+    """Same message, same nonce: Discord then drops an accidental repeat."""
+    content = json.dumps([destination["channel_id"], embeds], sort_keys=True)
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:25]
+
+
 def post_embeds(destination, auth, embeds):
     """Posts a batch of embeds to one destination.
 
@@ -310,7 +382,10 @@ def post_embeds(destination, auth, embeds):
     if destination["type"] == "bot":
         url = f"https://discord.com/api/v10/channels/{destination['channel_id']}/messages"
         response = requests.post(
-            url, headers={"Authorization": f"Bot {auth}"}, json={"embeds": embeds}, timeout=30
+            url,
+            headers={"Authorization": f"Bot {auth}"},
+            json={"embeds": embeds, "nonce": _nonce(destination, embeds), "enforce_nonce": True},
+            timeout=30,
         )
     elif destination["type"] == "webhook":
         response = requests.post(auth, json={"embeds": embeds}, timeout=30)
@@ -330,6 +405,50 @@ def _status_code(exc):
     if response is None:
         return None
     return getattr(response, "status_code", None)
+
+
+def _retry_after_seconds(exc):
+    try:
+        return float(exc.response.headers.get("Retry-After", 0))
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def _is_transient(destination, exc):
+    # Webhooks have no nonce, so a retry there could post the message twice.
+    status = _status_code(exc)
+    return destination["type"] == "bot" and (status is None or status >= 500)
+
+
+def post_with_retry(name, destination, auth, embeds, budget):
+    """post_embeds, but waits out rate limits and retries brief outages.
+
+    budget["waits"] is how many rate-limit waits this destination has left; it
+    is shared by all its messages and spent even if the message then fails.
+    Raises the last exception once retries run out, or at once for others.
+    """
+    delays = list(TRANSIENT_RETRY_DELAYS)
+    while True:
+        try:
+            post_embeds(destination, auth, embeds)
+            return
+        except requests.RequestException as exc:
+            if _status_code(exc) != 429:
+                if not delays or not _is_transient(destination, exc):
+                    raise
+                time.sleep(delays.pop(0))
+                continue
+            retry_after = _retry_after_seconds(exc)
+            scope = exc.response.headers.get("X-RateLimit-Scope", "none given")
+            print(f"[{name}] Rate limited (Retry-After {retry_after:g}s, scope {scope}).", flush=True)
+            wait = max(RATE_LIMIT_WAIT_SECONDS, retry_after)
+            out_of_time = time.monotonic() - RUN_STARTED + wait > LAST_WAIT_ENDS_BY_SECONDS
+            if budget["waits"] <= 0 or retry_after > MAX_RETRY_AFTER_SECONDS or out_of_time:
+                raise
+            budget["waits"] -= 1
+            print(f"[{name}] Waiting {wait:g}s, then retrying.", flush=True)
+            checkpoint()
+            time.sleep(wait)
 
 
 def process_destination(name, destination, source_listings, state, save_callback, now=None, sources_complete=True):
@@ -365,22 +484,21 @@ def process_destination(name, destination, source_listings, state, save_callback
             print(f"[{name}] Deferring bootstrap: not all sources fetched successfully this run.")
             return True
         backfill = select_backfill(source_listings, destination.get("backfill", 0), now=now)
-        backfill_ids = {listing["id"] for listing in backfill}
-        backfill_keys = {dedup_key(listing) for listing in backfill}
-        seeded_ids = [i for i in bootstrap_posted_ids(source_listings) if i not in backfill_ids]
-        seeded_keys = [k for k in bootstrap_posted_keys(source_listings) if k not in backfill_keys]
-        state["destinations"][name] = {"ids": seeded_ids, "keys": seeded_keys}
+        seen = bootstrap_seen(source_listings)
+        for listing in backfill:
+            seen -= listing_fingerprints(listing)
+        state["destinations"][name] = {"seen": seen}
         save_callback()
         if not backfill:
-            print(f"[{name}] Bootstrap: seeded {len(seeded_ids)} active listing IDs, posted nothing.")
+            print(f"[{name}] Bootstrap: marked existing listings as seen, posted nothing.")
             return True
         print(
-            f"[{name}] Bootstrap: seeded {len(seeded_ids)} active listing IDs; "
+            f"[{name}] Bootstrap: marked existing listings as seen; "
             f"posting the {len(backfill)} newest."
         )
 
     dest_state = state["destinations"][name]
-    new_listings = find_new_listings(source_listings, dest_state["ids"], dest_state["keys"], now=now)
+    new_listings = find_new_listings(source_listings, dest_state["seen"], now=now)
 
     if not new_listings:
         print(f"[{name}] No new listings.")
@@ -403,12 +521,8 @@ def process_destination(name, destination, source_listings, state, save_callback
         )
         new_listings = new_listings[:PER_RUN_LISTING_LIMIT]
 
-    posted_ids = list(dest_state["ids"])
-    posted_keys = list(dest_state["keys"])
-
     postable = []
-    skipped_ids = []
-    skipped_keys = []
+    skipped = []
     for listing in new_listings:
         reason = validate_listing(listing)
         if reason is None:
@@ -418,39 +532,47 @@ def process_destination(name, destination, source_listings, state, save_callback
             listing_id = listing.get("id")
             print(f"[{name}] Skipping listing {listing_id!r}: {reason}")
             if listing_id is not None:
-                skipped_ids.append(listing_id)
-                skipped_keys.append(dedup_key(listing))
+                skipped.append(listing)
         else:
             print(f"[{name}] Skipping listing: {reason}")
 
-    if skipped_ids:
-        posted_ids.extend(skipped_ids)
-        posted_keys.extend(skipped_keys)
-        dest_state["ids"] = posted_ids
-        dest_state["keys"] = posted_keys
+    if skipped:
+        for listing in skipped:
+            dest_state["seen"] |= listing_fingerprints(listing)
         save_callback()
 
     posted_count = 0
     dropped_count = 0
     had_client_error = False
+    budget = {"waits": MAX_RATE_LIMIT_WAITS}
 
-    for batch in chunked(postable, EMBEDS_PER_MESSAGE):
+    batches = chunked(postable, EMBEDS_PER_MESSAGE)
+    first = True
+
+    while batches:
+        batch = batches.pop(0)
+        if not first:
+            time.sleep(SECONDS_BETWEEN_MESSAGES)
+        first = False
         batch_ids = [listing["id"] for listing in batch]
-        batch_keys = [dedup_key(listing) for listing in batch]
+        batch_seen = set().union(*(listing_fingerprints(listing) for listing in batch))
         try:
-            post_embeds(destination, auth, [format_embed(listing) for listing in batch])
+            embeds = [format_embed(listing) for listing in batch]
+            post_with_retry(name, destination, auth, embeds, budget)
         except requests.RequestException as exc:
             status = _status_code(exc)
+            if status == 400 and len(batch) > 1:
+                # One bad listing fails the whole message; resend one by one
+                # so only the bad one is dropped.
+                batches[:0] = [[listing] for listing in batch]
+                continue
             if status == 400:
                 print(
                     f"[{name}] Discord rejected a batch with HTTP {status}; dropping "
                     f"these listings without retry: {batch_ids}",
                     file=sys.stderr,
                 )
-                posted_ids.extend(batch_ids)
-                posted_keys.extend(batch_keys)
-                dest_state["ids"] = posted_ids
-                dest_state["keys"] = posted_keys
+                dest_state["seen"] |= batch_seen
                 save_callback()
                 dropped_count += len(batch_ids)
                 had_client_error = True
@@ -465,16 +587,13 @@ def process_destination(name, destination, source_listings, state, save_callback
             )
             return False
 
-        posted_ids.extend(batch_ids)
-        posted_keys.extend(batch_keys)
-        dest_state["ids"] = posted_ids
-        dest_state["keys"] = posted_keys
+        dest_state["seen"] |= batch_seen
         save_callback()
         posted_count += len(batch_ids)
 
     print(
         f"[{name}] Posted {posted_count} new listing(s); "
-        f"skipped {len(skipped_ids)} invalid; dropped {dropped_count} rejected."
+        f"skipped {len(skipped)} invalid; dropped {dropped_count} rejected."
     )
 
     return not had_client_error
@@ -511,6 +630,7 @@ def main():
             print(f"[{name}] Unexpected error: {type(exc).__name__}", file=sys.stderr)
             ok = False
         all_ok = all_ok and ok
+        checkpoint()
 
     sys.exit(0 if all_ok else 1)
 
