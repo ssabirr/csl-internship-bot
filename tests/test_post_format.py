@@ -121,8 +121,9 @@ def test_details_that_differ_are_shown_on_their_own_link():
     description = format_embed(listings)["description"]
     assert "📈 Quant · Summer 2027\n" in description
     assert (
-        "[Austin, TX](https://example.com/1) (PhD) · [Austin, TX #2](https://example.com/2) (Master's)"
-        " · [Austin, TX #3](https://example.com/3)" in description
+        "**Apply:**\n• [Austin, TX](https://example.com/1) · PhD\n"
+        "• [Austin, TX #2](https://example.com/2) · Master's\n"
+        "• [Austin, TX #3](https://example.com/3)" in description
     )
 
 

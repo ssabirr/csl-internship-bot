@@ -42,7 +42,7 @@ A grouped post uses the color of its most common field.
 ### Three kinds of posts
 
 1. **One job.** The title and **Apply here** both open the application.
-2. **One role, several openings.** Each location is its own link. A number such as "Austin, TX #2" means a second opening in the same place. If openings differ, the difference is in brackets after the link, such as "(PhD)".
+2. **One role, several openings.** Each location is its own link. A number such as "Austin, TX #2" means a second opening in the same place. If the openings differ, each is on its own line with its own details.
 3. **One company, several roles.** Used when a company has 3 or more different roles in the same check. Titled, for example, "Progress Rail · 4 new roles". Click a role, or a location under it.
 
 ### Good to know

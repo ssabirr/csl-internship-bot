@@ -145,18 +145,22 @@ def _join_lines(lines):
 
 
 def _location_links(listings):
-    """One link per opening, with any details the others don't share."""
+    """One link per opening: in a row, or as a list if their details differ."""
     shared = _shared_details(listings)
     used = {}
     links = []
+    differ = False
     for listing in listings:
         label = _locations(listing) or "Apply"
         used[label] = used.get(label, 0) + 1
         if used[label] > 1:
             label = f"{label} #{used[label]}"
         own = [part for part in _detail_list(listing) if part not in shared]
-        links.append(_link(label, listing.get("url", "")) + (f" ({', '.join(own)})" if own else ""))
-    return " · ".join(links)
+        differ = differ or bool(own)
+        links.append(" · ".join([_link(label, listing.get("url", "")), *own]))
+    if differ:
+        return "".join(f"\n• {link}" for link in links)
+    return " " + " · ".join(links)
 
 
 def _role_block(role):
@@ -167,7 +171,7 @@ def _role_block(role):
         return _join_lines(
             [f"**{_link(title, role[0].get('url', ''))}**", escape_markdown(_locations(role[0])), details]
         )
-    return _join_lines([f"**{escape_markdown(title)}**", f"Apply: {_location_links(role)}", details])
+    return _join_lines([f"**{escape_markdown(title)}**", f"Apply:{_location_links(role)}", details])
 
 
 def format_embed(listings):
@@ -188,7 +192,7 @@ def format_embed(listings):
             apply = f"**{_link('Apply here', first.get('url', ''))}**"
         else:
             where = ""
-            apply = f"**Apply:** {_location_links(listings)}"
+            apply = f"**Apply:**{_location_links(listings)}"
         description = _join_lines(
             [company, where, " · ".join(_badges(listings)), _details(listings), apply]
         )
