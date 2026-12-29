@@ -5,25 +5,20 @@ import pytest
 import requests
 
 from check_internships import (
-    DESCRIPTION_MAX_LEN,
     MAX_LISTING_AGE_SECONDS,
-    TITLE_MAX_LEN,
     bootstrap_seen,
-    chunked,
     dedup_key,
-    escape_markdown,
     find_new_listings,
     fingerprint,
-    format_embed,
     listing_fingerprints,
     post_with_retry,
     _resolve_auth,
     load_state,
     process_destination,
     save_state,
-    truncate,
     validate_listing,
 )
+from post_format import DESCRIPTION_MAX_LEN, TITLE_MAX_LEN, escape_markdown, format_embed, truncate
 
 
 @pytest.fixture(autouse=True)
@@ -138,13 +133,12 @@ def test_format_embed_contains_key_fields():
     listing["locations"] = ["Atlanta, GA", "Remote"]
     listing["url"] = "https://example.com/apply"
 
-    embed = format_embed(listing)
+    embed = format_embed([listing])
 
     assert embed["title"] == "Software Intern"
     assert embed["url"] == "https://example.com/apply"
     assert "Acme Corp" in embed["description"]
-    assert "Atlanta, GA, Remote" in embed["description"]
-    assert embed["fields"] == []
+    assert "Atlanta, GA · Remote" in embed["description"]
     assert isinstance(embed["timestamp"], str)
 
 
@@ -399,26 +393,27 @@ def test_truncate_shortens_long_text_to_limit():
 def test_format_embed_truncates_oversized_title():
     listing = _listing("a")
     listing["title"] = "x" * (TITLE_MAX_LEN + 50)
-    assert len(format_embed(listing)["title"]) == TITLE_MAX_LEN
+    assert len(format_embed([listing])["title"]) == TITLE_MAX_LEN
 
 
 def test_format_embed_truncates_oversized_description():
     listing = _listing("a")
     listing["company_name"] = "y" * (DESCRIPTION_MAX_LEN + 500)
-    assert len(format_embed(listing)["description"]) == DESCRIPTION_MAX_LEN
+    description = format_embed([listing])["description"]
+    assert len(description) < DESCRIPTION_MAX_LEN and "[Apply here](" in description
 
 
 def test_format_embed_handles_missing_locations():
     listing = _listing("a")
     del listing["locations"]
-    embed = format_embed(listing)
+    embed = format_embed([listing])
     assert "Acme" in embed["description"]
 
 
 def test_format_embed_handles_non_list_locations():
     listing = _listing("a")
     listing["locations"] = None
-    assert "Acme" in format_embed(listing)["description"]
+    assert "Acme" in format_embed([listing])["description"]
 
 
 # --- markdown escaping ----------------------------------------------------
@@ -440,34 +435,9 @@ def test_escape_markdown_leaves_plain_text_alone():
 def test_format_embed_escapes_company_name():
     listing = _listing("a")
     listing["company_name"] = "[Evil](https://phish.example)"
-    description = format_embed(listing)["description"]
+    description = format_embed([listing])["description"]
     assert "[Evil](https://phish.example)" not in description
     assert "\\[Evil\\]" in description
-
-
-# --- batching -------------------------------------------------------------
-
-
-def test_chunked_splits_25_into_10_10_5():
-    batches = chunked(list(range(25)), 10)
-    assert [len(b) for b in batches] == [10, 10, 5]
-
-
-def test_chunked_exact_multiple():
-    assert [len(b) for b in chunked(list(range(20)), 10)] == [10, 10]
-
-
-def test_chunked_fewer_than_size():
-    assert chunked([1, 2, 3], 10) == [[1, 2, 3]]
-
-
-def test_chunked_empty():
-    assert chunked([], 10) == []
-
-
-def test_chunked_preserves_order_and_contents():
-    items = list(range(25))
-    assert [x for batch in chunked(items, 10) for x in batch] == items
 
 
 # --- multi-destination posting dispatch -------------------------------------
@@ -590,6 +560,7 @@ def test_process_destination_bootstraps_when_sources_complete(monkeypatch):
 def _distinct_listing(n, now):
     listing = _listing(f"id{n}", date_posted=now - n * 60)
     listing["url"] = f"https://example.com/job/{n}"
+    listing["company_name"] = f"Company {n}"  # so each one is its own post
     return listing
 
 

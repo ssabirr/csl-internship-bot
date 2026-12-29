@@ -1,0 +1,111 @@
+import pytest
+
+from post_format import (
+    DEFAULT_COLOR,
+    DESCRIPTION_MAX_LEN,
+    EMBEDS_PER_MESSAGE,
+    FIELDS,
+    MESSAGE_MAX_CHARS,
+    _discord_length,
+    format_embed,
+    group_listings,
+    pack_messages,
+)
+
+
+def job(n, company="Acme", title="Intern", locations=("Austin, TX",), **extra):
+    return {
+        "id": f"id{n}",
+        "company_name": company,
+        "title": title,
+        "url": f"https://example.com/{n}",
+        "locations": list(locations),
+        "date_posted": 1_798_000_000 + n,
+        **extra,
+    }
+
+
+def ids(groups):
+    return [[listing["id"] for listing in group] for group in groups]
+
+
+def test_same_role_in_several_places_is_one_post_with_a_link_each():
+    groups = group_listings([job(1), job(2, title=" intern ", locations=["Boston, MA"])])
+    assert ids(groups) == [["id1", "id2"]]
+    embed = format_embed(groups[0])
+    assert "url" not in embed
+    assert "[Austin, TX](https://example.com/1) · [Boston, MA](https://example.com/2)" in embed["description"]
+
+
+def test_company_with_three_roles_shares_one_post_but_two_roles_do_not():
+    assert ids(group_listings([job(1, title="A"), job(2, title="B")])) == [["id1"], ["id2"]]
+    groups = group_listings([job(1, title="A"), job(2, title="B"), job(3, title="C")])
+    assert ids(groups) == [["id1", "id2", "id3"]]
+    embed = format_embed(groups[0])
+    assert embed["title"] == "Acme · 3 new internships"
+    assert all(f"[{t}](https://example.com/{n})" in embed["description"] for n, t in enumerate("ABC", 1))
+
+
+def test_different_companies_are_never_mixed():
+    assert len(group_listings([job(n, company=f"C{n}") for n in range(5)])) == 5
+
+
+def test_newest_group_comes_last():
+    groups = group_listings([job(9, company="New"), job(1, company="Old"), job(5, company="Mid")])
+    assert [group[0]["company_name"] for group in groups] == ["Old", "Mid", "New"]
+
+
+def test_big_batch_keeps_every_link_within_discord_limits():
+    long = "https://example.com/" + "x" * 230 + "/"
+    listings = [job(n, title=f"Role {n % 40}", url=f"{long}{n}") for n in range(150)]
+    messages = pack_messages(group_listings(listings))
+    embeds = [[format_embed(group) for group in message] for message in messages]
+    text = "".join(e["description"] for message in embeds for e in message)
+    assert all(f"/{n})" in text for n in range(150))
+    assert sorted(l["id"] for m in messages for g in m for l in g) == sorted(l["id"] for l in listings)
+    for message in embeds:
+        assert len(message) <= EMBEDS_PER_MESSAGE
+        assert sum(map(_discord_length, message)) <= MESSAGE_MAX_CHARS
+        assert all("…" not in e["description"] for e in message)
+
+
+def test_details_color_and_georgia_badge():
+    embed = format_embed(
+        [job(1, locations=["Austin, TX", "Atlanta, GA"], category="Software", terms=["Summer 2027"], degrees=["PhD"])]
+    )
+    assert embed["color"] == FIELDS["software"][2]
+    assert "Atlanta, GA · Austin, TX\n📍 **Georgia**\n💻 Software · Summer 2027 · PhD" in embed["description"]
+
+
+@pytest.mark.parametrize(
+    "location, badge",
+    [
+        ("Alpharetta, GA", "Georgia"),
+        ("Remote in USA", "Remote"),
+        ("Tbilisi, Georgia", None),
+        ("Gaithersburg, MD", None),
+        ("Austin, TX", None),
+    ],
+)
+def test_badges(location, badge):
+    description = format_embed([job(1, locations=[location])])["description"]
+    assert ("📍" in description) == bool(badge)
+    assert badge is None or f"📍 **{badge}**" in description
+
+
+def test_unknown_or_broken_details_are_left_out():
+    for extra in ({}, {"category": None, "terms": "x", "degrees": 5}, {"category": "??", "terms": ["N/A", None]}):
+        embed = format_embed([job(1, **extra)])
+        assert embed["color"] == DEFAULT_COLOR
+        assert embed["description"] == "**Acme**\nAustin, TX\n**[Apply here](https://example.com/1)**"
+
+
+def test_links_survive_brackets_spaces_and_parentheses():
+    listings = [job(n, title=t, url="https://e.com/a b(1)") for n, t in enumerate(["X [Y]", "B", "C"])]
+    assert "[X (Y)](https://e.com/a%20b%281%29)" in format_embed(listings)["description"]
+
+
+def test_many_locations_are_summarised():
+    embed = format_embed([job(1, locations=[f"City {n}" for n in range(52)] + ["Atlanta, GA"])])
+    assert "Atlanta, GA · City 0" in embed["description"] and "+47 more" in embed["description"]
+    assert len(embed["description"]) < DESCRIPTION_MAX_LEN

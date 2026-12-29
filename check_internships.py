@@ -1,4 +1,3 @@
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -6,6 +5,8 @@ import subprocess
 import sys
 import time
 import requests
+
+from post_format import format_embed, group_listings, pack_messages
 
 SOURCES = [
     (
@@ -20,11 +21,6 @@ SOURCES = [
     ),
 ]
 STATE_PATH = "posted.json"
-
-# Discord limits.
-EMBEDS_PER_MESSAGE = 10
-TITLE_MAX_LEN = 256
-DESCRIPTION_MAX_LEN = 4096
 
 # Process at most this many new listings per run, oldest first; any excess
 # is simply left for the next run (nothing is marked handled, so it's
@@ -67,7 +63,6 @@ SECONDS_BETWEEN_MESSAGES = 1.5
 TRANSIENT_RETRY_DELAYS = (2, 5, 10)
 
 REQUIRED_FIELDS = ("id", "title", "url", "date_posted", "company_name")
-MARKDOWN_SPECIAL_CHARS = "*_~`|>[]()"
 
 # Sane epoch bounds for date_posted (year 2000 - year 2100). Rejects values
 # datetime.fromtimestamp can't handle (e.g. upstream emitting milliseconds
@@ -75,23 +70,6 @@ MARKDOWN_SPECIAL_CHARS = "*_~`|>[]()"
 # and permanently wedge that listing.
 MIN_VALID_EPOCH = 946684800  # 2000-01-01T00:00:00Z
 MAX_VALID_EPOCH = 4102444800  # 2100-01-01T00:00:00Z
-
-
-def escape_markdown(text):
-    """Escape Discord/Markdown-significant characters in free text."""
-    out = []
-    for char in str(text):
-        if char == "\\" or char in MARKDOWN_SPECIAL_CHARS:
-            out.append("\\")
-        out.append(char)
-    return "".join(out)
-
-
-def truncate(text, limit):
-    """Shorten text to at most `limit` characters, marking the cut."""
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1] + "…"
 
 
 def validate_listing(listing):
@@ -117,13 +95,6 @@ def validate_listing(listing):
     if not isinstance(listing.get("url"), str):
         return "field 'url' is not a string"
     return None
-
-
-def chunked(items, size):
-    """Split a list into consecutive chunks of at most `size` items."""
-    if size < 1:
-        raise ValueError("size must be at least 1")
-    return [items[i : i + size] for i in range(0, len(items), size)]
 
 
 def _sort_key(listing):
@@ -215,30 +186,6 @@ def select_backfill(source_listings, count, now=None):
         seen_keys.add(key)
         chosen.append(listing)
     return chosen
-
-
-def format_embed(listing):
-    locations = listing.get("locations") or []
-    if not isinstance(locations, list):
-        locations = []
-    location_text = ", ".join(str(loc) for loc in locations)
-
-    company = escape_markdown(listing.get("company_name", ""))
-    description = f"**{company}**"
-    if location_text:
-        description += f"\n{escape_markdown(location_text)}"
-
-    timestamp = datetime.fromtimestamp(
-        listing["date_posted"], tz=timezone.utc
-    ).isoformat()
-
-    return {
-        "title": truncate(listing.get("title", ""), TITLE_MAX_LEN),
-        "url": listing.get("url", ""),
-        "description": truncate(description, DESCRIPTION_MAX_LEN),
-        "fields": [],
-        "timestamp": timestamp,
-    }
 
 
 def fetch_source_listings(url):
@@ -546,7 +493,8 @@ def process_destination(name, destination, source_listings, state, save_callback
     had_client_error = False
     budget = {"waits": MAX_RATE_LIMIT_WAITS}
 
-    batches = chunked(postable, EMBEDS_PER_MESSAGE)
+    # Each batch is one message: a list of groups, each group one embed.
+    batches = pack_messages(group_listings(postable))
     first = True
 
     while batches:
@@ -554,17 +502,18 @@ def process_destination(name, destination, source_listings, state, save_callback
         if not first:
             time.sleep(SECONDS_BETWEEN_MESSAGES)
         first = False
-        batch_ids = [listing["id"] for listing in batch]
-        batch_seen = set().union(*(listing_fingerprints(listing) for listing in batch))
+        listings = [listing for group in batch for listing in group]
+        batch_ids = [listing["id"] for listing in listings]
+        batch_seen = set().union(*(listing_fingerprints(listing) for listing in listings))
         try:
-            embeds = [format_embed(listing) for listing in batch]
+            embeds = [format_embed(group) for group in batch]
             post_with_retry(name, destination, auth, embeds, budget)
         except requests.RequestException as exc:
             status = _status_code(exc)
-            if status == 400 and len(batch) > 1:
+            if status == 400 and len(listings) > 1:
                 # One bad listing fails the whole message; resend one by one
                 # so only the bad one is dropped.
-                batches[:0] = [[listing] for listing in batch]
+                batches[:0] = [[[listing]] for listing in listings]
                 continue
             if status == 400:
                 print(
