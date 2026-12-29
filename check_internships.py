@@ -6,6 +6,7 @@ import sys
 import time
 import requests
 
+from greenhouse import fetch_greenhouse
 from job_match import is_short_link, job_key, resolve_short_links
 from post_format import format_embed, group_listings, pack_messages
 
@@ -630,6 +631,9 @@ def main():
 
     def save_callback():
         save_state(STATE_PATH, state)
+
+    # An extra source: its failures don't count as a failed source.
+    source_listings = source_listings + fetch_greenhouse(source_listings)
 
     sources_complete = not failed_sources
 

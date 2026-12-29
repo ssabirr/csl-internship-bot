@@ -24,6 +24,7 @@ from post_format import DESCRIPTION_MAX_LEN, TITLE_MAX_LEN, escape_markdown, for
 @pytest.fixture(autouse=True)
 def sleeps(monkeypatch):
     """No test really sleeps; tests can inspect what would have been slept."""
+    monkeypatch.setattr("check_internships.fetch_greenhouse", lambda listings: [])
     recorded = []
     monkeypatch.setattr("check_internships.time.sleep", recorded.append)
     return recorded
