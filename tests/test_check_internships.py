@@ -1,6 +1,7 @@
 import time
 
 import pytest
+import requests
 
 from check_internships import (
     DESCRIPTION_MAX_LEN,
@@ -523,3 +524,54 @@ def test_process_destination_bootstraps_when_sources_complete(monkeypatch):
     assert ok is True
     assert state["destinations"]["icna"]["ids"] == ["a"]
     assert len(calls) == 1
+
+
+# --- first-run backfill -----------------------------------------------------
+
+
+def _distinct_listing(n, now):
+    listing = _listing(f"id{n}", date_posted=now - n * 60)
+    listing["url"] = f"https://example.com/job/{n}"
+    return listing
+
+
+def _run_backfill(monkeypatch, listings, state, now, post):
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "fake")
+    monkeypatch.setattr("check_internships.post_embeds", post)
+    destination = {"name": "hub", "type": "bot", "channel_id": "1", "backfill": 30}
+    return process_destination("hub", destination, listings, state, lambda: None, now=now)
+
+
+def test_backfill_posts_newest_30_oldest_first_then_nothing_on_next_run(monkeypatch):
+    now = int(time.time())
+    listings = [_distinct_listing(n, now) for n in range(1, 51)]
+    duplicate = dict(listings[0], id="same-job-other-source")
+    listings.append(duplicate)
+    batches = []
+    post = lambda dest, auth, embeds: batches.append([e["url"] for e in embeds])
+    state = {"destinations": {}}
+
+    assert _run_backfill(monkeypatch, listings, state, now, post) is True
+    assert [len(b) for b in batches] == [10, 10, 10]
+    posted = [url for batch in batches for url in batch]
+    assert posted == [f"https://example.com/job/{n}" for n in range(30, 0, -1)]
+
+    batches.clear()
+    assert _run_backfill(monkeypatch, listings, state, now, post) is True
+    assert batches == []
+
+
+def test_backfill_failure_retries_only_unposted_listings(monkeypatch):
+    now = int(time.time())
+    listings = [_distinct_listing(n, now) for n in range(1, 51)]
+    calls = []
+
+    def fail_second(dest, auth, embeds):
+        calls.append(len(embeds))
+        if len(calls) == 2:
+            raise requests.ConnectionError()
+
+    state = {"destinations": {}}
+    assert _run_backfill(monkeypatch, listings, state, now, fail_second) is False
+    assert _run_backfill(monkeypatch, listings, state, now, fail_second) is True
+    assert calls == [10, 10, 10, 10]
