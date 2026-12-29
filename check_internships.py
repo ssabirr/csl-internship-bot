@@ -1,4 +1,3 @@
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -6,6 +5,9 @@ import subprocess
 import sys
 import time
 import requests
+
+from job_match import is_short_link, job_key, resolve_short_links
+from post_format import format_embed, group_listings, pack_messages
 
 SOURCES = [
     (
@@ -20,11 +22,6 @@ SOURCES = [
     ),
 ]
 STATE_PATH = "posted.json"
-
-# Discord limits.
-EMBEDS_PER_MESSAGE = 10
-TITLE_MAX_LEN = 256
-DESCRIPTION_MAX_LEN = 4096
 
 # Process at most this many new listings per run, oldest first; any excess
 # is simply left for the next run (nothing is marked handled, so it's
@@ -67,7 +64,6 @@ SECONDS_BETWEEN_MESSAGES = 1.5
 TRANSIENT_RETRY_DELAYS = (2, 5, 10)
 
 REQUIRED_FIELDS = ("id", "title", "url", "date_posted", "company_name")
-MARKDOWN_SPECIAL_CHARS = "*_~`|>[]()"
 
 # Sane epoch bounds for date_posted (year 2000 - year 2100). Rejects values
 # datetime.fromtimestamp can't handle (e.g. upstream emitting milliseconds
@@ -75,23 +71,6 @@ MARKDOWN_SPECIAL_CHARS = "*_~`|>[]()"
 # and permanently wedge that listing.
 MIN_VALID_EPOCH = 946684800  # 2000-01-01T00:00:00Z
 MAX_VALID_EPOCH = 4102444800  # 2100-01-01T00:00:00Z
-
-
-def escape_markdown(text):
-    """Escape Discord/Markdown-significant characters in free text."""
-    out = []
-    for char in str(text):
-        if char == "\\" or char in MARKDOWN_SPECIAL_CHARS:
-            out.append("\\")
-        out.append(char)
-    return "".join(out)
-
-
-def truncate(text, limit):
-    """Shorten text to at most `limit` characters, marking the cut."""
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1] + "…"
 
 
 def validate_listing(listing):
@@ -116,14 +95,9 @@ def validate_listing(listing):
         return "field 'title' is not a string"
     if not isinstance(listing.get("url"), str):
         return "field 'url' is not a string"
+    if not listing["url"].strip().lower().startswith(("http://", "https://")):
+        return "field 'url' is not a web address"
     return None
-
-
-def chunked(items, size):
-    """Split a list into consecutive chunks of at most `size` items."""
-    if size < 1:
-        raise ValueError("size must be at least 1")
-    return [items[i : i + size] for i in range(0, len(items), size)]
 
 
 def _sort_key(listing):
@@ -188,6 +162,32 @@ def find_new_listings(source_listings, seen, now=None):
     return new
 
 
+def drop_known_jobs(listings, source_listings, seen, resolved):
+    """Remove listings whose job this destination already has under another id.
+
+    Returns (unique, repeats). When both sources bring a new job in the same
+    run, the copy with more detail is kept. Each repeat is (listing, kept):
+    `kept` is the copy about to be posted, or None if it was posted before.
+    """
+    posted_keys = {
+        job_key(listing, resolved)
+        for listing in source_listings
+        if fingerprint(listing.get("id")) in seen and validate_listing(listing) is None
+    }
+    kept = {}
+    repeats = []
+    for listing in sorted(listings, key=lambda item: not item.get("category")):
+        key = job_key(listing, resolved)
+        if key in posted_keys or fingerprint(key) in seen:
+            repeats.append((listing, None))
+        elif key in kept:
+            repeats.append((listing, kept[key]))
+        else:
+            kept[key] = listing
+    kept_ids = {id(listing) for listing in kept.values()}
+    return [listing for listing in listings if id(listing) in kept_ids], repeats
+
+
 def bootstrap_seen(source_listings):
     """Fingerprints of every open listing, so none of them count as new."""
     seen = set()
@@ -197,7 +197,7 @@ def bootstrap_seen(source_listings):
     return seen
 
 
-def select_backfill(source_listings, count, now=None):
+def select_backfill(source_listings, count, now=None, resolved=None):
     """The `count` newest postable listings, one per distinct job.
 
     Drawn from the same rules as a normal run (recent, open, valid), so
@@ -209,36 +209,12 @@ def select_backfill(source_listings, count, now=None):
     for listing in reversed(find_new_listings(source_listings, set(), now=now)):
         if len(chosen) >= count:
             break
-        key = dedup_key(listing)
+        key = job_key(listing, resolved)
         if key in seen_keys or validate_listing(listing) is not None:
             continue
         seen_keys.add(key)
         chosen.append(listing)
     return chosen
-
-
-def format_embed(listing):
-    locations = listing.get("locations") or []
-    if not isinstance(locations, list):
-        locations = []
-    location_text = ", ".join(str(loc) for loc in locations)
-
-    company = escape_markdown(listing.get("company_name", ""))
-    description = f"**{company}**"
-    if location_text:
-        description += f"\n{escape_markdown(location_text)}"
-
-    timestamp = datetime.fromtimestamp(
-        listing["date_posted"], tz=timezone.utc
-    ).isoformat()
-
-    return {
-        "title": truncate(listing.get("title", ""), TITLE_MAX_LEN),
-        "url": listing.get("url", ""),
-        "description": truncate(description, DESCRIPTION_MAX_LEN),
-        "fields": [],
-        "timestamp": timestamp,
-    }
 
 
 def fetch_source_listings(url):
@@ -451,7 +427,7 @@ def post_with_retry(name, destination, auth, embeds, budget):
             time.sleep(wait)
 
 
-def process_destination(name, destination, source_listings, state, save_callback, now=None, sources_complete=True):
+def process_destination(name, destination, source_listings, state, save_callback, now=None, sources_complete=True, resolved=None):
     """Processes one destination's share of a run.
 
     `state` is the full {"destinations": {...}} tree; this destination's
@@ -474,6 +450,7 @@ def process_destination(name, destination, source_listings, state, save_callback
     loads -- bootstrap retries automatically on a future run once all
     sources succeed.
     """
+    resolved = resolved or {}
     auth = _resolve_auth(destination)
     if auth is None:
         print(f"[{name}] Missing required secret; skipping this destination.", file=sys.stderr)
@@ -483,10 +460,14 @@ def process_destination(name, destination, source_listings, state, save_callback
         if not sources_complete:
             print(f"[{name}] Deferring bootstrap: not all sources fetched successfully this run.")
             return True
-        backfill = select_backfill(source_listings, destination.get("backfill", 0), now=now)
+        backfill = select_backfill(source_listings, destination.get("backfill", 0), now=now, resolved=resolved)
         seen = bootstrap_seen(source_listings)
-        for listing in backfill:
-            seen -= listing_fingerprints(listing)
+        # Also leave the other source's copy of each chosen job unmarked, or
+        # the chosen one would look already posted.
+        backfill_keys = {job_key(listing, resolved) for listing in backfill}
+        for listing in source_listings:
+            if job_key(listing, resolved) in backfill_keys:
+                seen -= listing_fingerprints(listing)
         state["destinations"][name] = {"seen": seen}
         save_callback()
         if not backfill:
@@ -541,12 +522,34 @@ def process_destination(name, destination, source_listings, state, save_callback
             dest_state["seen"] |= listing_fingerprints(listing)
         save_callback()
 
+    try:
+        postable, repeats = drop_known_jobs(postable, source_listings, dest_state["seen"], resolved)
+    except Exception as exc:
+        # Posting a repeat is better than posting nothing.
+        print(f"[{name}] Could not match jobs across sources: {type(exc).__name__}", file=sys.stderr)
+        repeats = []
+    marks = {
+        id(listing): listing_fingerprints(listing) | {fingerprint(job_key(listing, resolved))}
+        for listing in postable
+    }
+    already_posted = set()
+    for listing, kept in repeats:
+        # A repeat of a job still waiting to go out is marked along with it.
+        (already_posted if kept is None else marks[id(kept)]).update(listing_fingerprints(listing))
+    if already_posted:
+        dest_state["seen"] |= already_posted
+        save_callback()
+    # Link straight to the employer instead of through the short link.
+    marks_by_id = {str(listing["id"]): marks[id(listing)] for listing in postable}
+    postable = [{**listing, "url": resolved.get(str(listing["id"]), listing["url"])} for listing in postable]
+
     posted_count = 0
     dropped_count = 0
     had_client_error = False
     budget = {"waits": MAX_RATE_LIMIT_WAITS}
 
-    batches = chunked(postable, EMBEDS_PER_MESSAGE)
+    # Each batch is one message: a list of groups, each group one embed.
+    batches = pack_messages(group_listings(postable))
     first = True
 
     while batches:
@@ -554,17 +557,18 @@ def process_destination(name, destination, source_listings, state, save_callback
         if not first:
             time.sleep(SECONDS_BETWEEN_MESSAGES)
         first = False
-        batch_ids = [listing["id"] for listing in batch]
-        batch_seen = set().union(*(listing_fingerprints(listing) for listing in batch))
+        listings = [listing for group in batch for listing in group]
+        batch_ids = [listing["id"] for listing in listings]
+        batch_seen = set().union(*(marks_by_id[str(listing["id"])] for listing in listings))
         try:
-            embeds = [format_embed(listing) for listing in batch]
+            embeds = [format_embed(group) for group in batch]
             post_with_retry(name, destination, auth, embeds, budget)
         except requests.RequestException as exc:
             status = _status_code(exc)
-            if status == 400 and len(batch) > 1:
+            if status == 400 and len(listings) > 1:
                 # One bad listing fails the whole message; resend one by one
                 # so only the bad one is dropped.
-                batches[:0] = [[listing] for listing in batch]
+                batches[:0] = [[[listing]] for listing in listings]
                 continue
             if status == 400:
                 print(
@@ -593,10 +597,23 @@ def process_destination(name, destination, source_listings, state, save_callback
 
     print(
         f"[{name}] Posted {posted_count} new listing(s); "
-        f"skipped {len(skipped)} invalid; dropped {dropped_count} rejected."
+        f"skipped {len(skipped)} invalid; dropped {dropped_count} rejected; "
+        f"left out {len(repeats)} already listed by the other source."
     )
 
     return not had_client_error
+
+
+def short_links_needed(source_listings, state):
+    """Short-linked listings that at least one server is about to handle."""
+    seen_everywhere = set.intersection(
+        *(state["destinations"].get(d["name"], {"seen": set()})["seen"] for d in DESTINATIONS)
+    )
+    return [
+        listing
+        for listing in find_new_listings(source_listings, seen_everywhere)
+        if is_short_link(listing) and validate_listing(listing) is None
+    ]
 
 
 def main():
@@ -616,12 +633,25 @@ def main():
 
     sources_complete = not failed_sources
 
+    try:
+        resolved = resolve_short_links(short_links_needed(source_listings, state))
+    except Exception as exc:
+        # Matching jobs across sources is a nicety; posting must go on without.
+        print(f"Could not resolve short links: {type(exc).__name__}", file=sys.stderr)
+        resolved = {}
+
     all_ok = True
     for destination in DESTINATIONS:
         name = destination["name"]
         try:
             ok = process_destination(
-                name, destination, source_listings, state, save_callback, sources_complete=sources_complete
+                name,
+                destination,
+                source_listings,
+                state,
+                save_callback,
+                sources_complete=sources_complete,
+                resolved=resolved,
             )
         except Exception as exc:
             # Never let one destination's unexpected failure stop the others

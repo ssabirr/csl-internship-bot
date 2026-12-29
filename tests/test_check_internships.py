@@ -5,25 +5,20 @@ import pytest
 import requests
 
 from check_internships import (
-    DESCRIPTION_MAX_LEN,
     MAX_LISTING_AGE_SECONDS,
-    TITLE_MAX_LEN,
     bootstrap_seen,
-    chunked,
     dedup_key,
-    escape_markdown,
     find_new_listings,
     fingerprint,
-    format_embed,
     listing_fingerprints,
     post_with_retry,
     _resolve_auth,
     load_state,
     process_destination,
     save_state,
-    truncate,
     validate_listing,
 )
+from post_format import DESCRIPTION_MAX_LEN, TITLE_MAX_LEN, escape_markdown, format_embed, truncate
 
 
 @pytest.fixture(autouse=True)
@@ -138,13 +133,12 @@ def test_format_embed_contains_key_fields():
     listing["locations"] = ["Atlanta, GA", "Remote"]
     listing["url"] = "https://example.com/apply"
 
-    embed = format_embed(listing)
+    embed = format_embed([listing])
 
     assert embed["title"] == "Software Intern"
     assert embed["url"] == "https://example.com/apply"
     assert "Acme Corp" in embed["description"]
-    assert "Atlanta, GA, Remote" in embed["description"]
-    assert embed["fields"] == []
+    assert "Atlanta, GA · Remote" in embed["description"]
     assert isinstance(embed["timestamp"], str)
 
 
@@ -399,26 +393,27 @@ def test_truncate_shortens_long_text_to_limit():
 def test_format_embed_truncates_oversized_title():
     listing = _listing("a")
     listing["title"] = "x" * (TITLE_MAX_LEN + 50)
-    assert len(format_embed(listing)["title"]) == TITLE_MAX_LEN
+    assert len(format_embed([listing])["title"]) == TITLE_MAX_LEN
 
 
 def test_format_embed_truncates_oversized_description():
     listing = _listing("a")
     listing["company_name"] = "y" * (DESCRIPTION_MAX_LEN + 500)
-    assert len(format_embed(listing)["description"]) == DESCRIPTION_MAX_LEN
+    description = format_embed([listing])["description"]
+    assert len(description) < DESCRIPTION_MAX_LEN and "[Apply here](" in description
 
 
 def test_format_embed_handles_missing_locations():
     listing = _listing("a")
     del listing["locations"]
-    embed = format_embed(listing)
+    embed = format_embed([listing])
     assert "Acme" in embed["description"]
 
 
 def test_format_embed_handles_non_list_locations():
     listing = _listing("a")
     listing["locations"] = None
-    assert "Acme" in format_embed(listing)["description"]
+    assert "Acme" in format_embed([listing])["description"]
 
 
 # --- markdown escaping ----------------------------------------------------
@@ -440,34 +435,9 @@ def test_escape_markdown_leaves_plain_text_alone():
 def test_format_embed_escapes_company_name():
     listing = _listing("a")
     listing["company_name"] = "[Evil](https://phish.example)"
-    description = format_embed(listing)["description"]
+    description = format_embed([listing])["description"]
     assert "[Evil](https://phish.example)" not in description
     assert "\\[Evil\\]" in description
-
-
-# --- batching -------------------------------------------------------------
-
-
-def test_chunked_splits_25_into_10_10_5():
-    batches = chunked(list(range(25)), 10)
-    assert [len(b) for b in batches] == [10, 10, 5]
-
-
-def test_chunked_exact_multiple():
-    assert [len(b) for b in chunked(list(range(20)), 10)] == [10, 10]
-
-
-def test_chunked_fewer_than_size():
-    assert chunked([1, 2, 3], 10) == [[1, 2, 3]]
-
-
-def test_chunked_empty():
-    assert chunked([], 10) == []
-
-
-def test_chunked_preserves_order_and_contents():
-    items = list(range(25))
-    assert [x for batch in chunked(items, 10) for x in batch] == items
 
 
 # --- multi-destination posting dispatch -------------------------------------
@@ -535,7 +505,7 @@ def test_main_continues_other_destinations_if_one_raises_unexpectedly(monkeypatc
 
     calls = []
 
-    def fake_process_destination(name, destination, source_listings, state, save_callback, now=None, sources_complete=True):
+    def fake_process_destination(name, destination, source_listings, state, save_callback, **kwargs):
         calls.append(name)
         if name == "bad":
             raise RuntimeError("boom")
@@ -590,6 +560,7 @@ def test_process_destination_bootstraps_when_sources_complete(monkeypatch):
 def _distinct_listing(n, now):
     listing = _listing(f"id{n}", date_posted=now - n * 60)
     listing["url"] = f"https://example.com/job/{n}"
+    listing["company_name"] = f"Company {n}"  # so each one is its own post
     return listing
 
 
@@ -654,7 +625,7 @@ def test_state_is_saved_after_every_message(monkeypatch):
     now, listings, sent, state = _setup(monkeypatch, 25, [])
     saved = []
     _run_gsu(listings, state, now, lambda: saved.append(len(state["destinations"]["gsu"]["seen"])))
-    assert saved == [20, 40, 50]
+    assert saved == [30, 60, 75]  # id, dedup key and job key for each listing
 
 
 def test_wait_cap_is_shared_by_all_messages_to_a_server(monkeypatch, sleeps):
@@ -804,3 +775,171 @@ def test_source_fetch_is_retried_after_a_brief_outage(monkeypatch, sleeps):
     monkeypatch.setattr("check_internships.requests.get", fake_get)
     assert ci.fetch_all_sources([("s", "http://s")]) == ([{"id": "a"}], [])
     assert sleeps == [2]
+
+
+# --- the same job in both sources --------------------------------------------
+
+
+def _pair(now, n=1):
+    """One job as each source lists it, and the resolved short link."""
+    direct = _distinct_listing(n, now)
+    direct.update(category="Software", title="Intern - Data", url=f"https://jobs.co/apply/12345{n}?utm_source=S")
+    short = {**direct, "id": f"short{n}", "title": "Intern, Data", "url": f"https://go.vansh.nyc/x{n}"}
+    del short["category"]
+    return direct, short, {f"short{n}": f"https://www.jobs.co/apply/12345{n}?ref=v"}
+
+
+def _post_all(monkeypatch, listings, state, now, resolved, errors=()):
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "fake")
+    sent = _post_failing_with(monkeypatch, list(errors))
+    ok = process_destination("gsu", BOT, listings, state, lambda: None, now=now, resolved=resolved)
+    return ok, "".join(e["description"] + e.get("url", "") for batch in sent for e in batch)
+
+
+def test_job_in_both_sources_is_posted_once_with_the_detailed_copy(monkeypatch):
+    now = int(time.time())
+    direct, short, resolved = _pair(now)
+    state = {"destinations": {"gsu": {"seen": set()}}}
+    ok, text = _post_all(monkeypatch, [short, direct], state, now, resolved)
+    assert ok and "Software" in text and "www.jobs.co" not in text
+    # Alone, the short-linked copy links straight to the employer.
+    alone = _post_all(monkeypatch, [short], {"destinations": {"gsu": {"seen": set()}}}, now, resolved)[1]
+    assert "https://www.jobs.co/apply/123451" in alone and "go.vansh.nyc" not in alone
+    assert listing_fingerprints(short) | listing_fingerprints(direct) <= state["destinations"]["gsu"]["seen"]
+
+
+@pytest.mark.parametrize("first", ["direct", "short"])
+def test_job_arriving_later_from_the_other_source_is_not_reposted(monkeypatch, first):
+    now = int(time.time())
+    direct, short, resolved = _pair(now)
+    early = direct if first == "direct" else short
+    state = {"destinations": {"gsu": {"seen": set()}}}
+    assert _post_all(monkeypatch, [early], state, now, resolved)[1]
+    # The first copy may even be gone from its source, and its link unresolved.
+    later = short if early is direct else direct
+    assert _post_all(monkeypatch, [later], state, now, resolved if later is short else {}) == (True, "")
+
+
+def test_job_posted_before_this_feature_is_recognised_from_its_source(monkeypatch):
+    now = int(time.time())
+    direct, short, resolved = _pair(now)
+    state = {"destinations": {"gsu": {"seen": listing_fingerprints(direct)}}}
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved) == (True, "")
+
+
+def test_both_copies_are_retried_if_posting_fails(monkeypatch):
+    now = int(time.time())
+    direct, short, resolved = _pair(now)
+    state = {"destinations": {"gsu": {"seen": set()}}}
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved, [_http_error(403)]) == (False, "")
+    assert state["destinations"]["gsu"]["seen"] == set()
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved)[1]
+
+
+def test_backfill_of_a_job_in_both_sources_survives_a_failed_first_run(monkeypatch):
+    now = int(time.time())
+    direct, short, resolved = _pair(now)
+    monkeypatch.setitem(BOT, "backfill", 1)
+    state = {"destinations": {}}
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved, [_http_error(403)]) == (False, "")
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved)[1]
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved) == (True, "")
+
+
+def test_unresolved_short_link_is_still_posted(monkeypatch):
+    now = int(time.time())
+    _, short, _ = _pair(now)
+    state = {"destinations": {"gsu": {"seen": set()}}}
+    assert "https://go.vansh.nyc/x1" in _post_all(monkeypatch, [short], state, now, {})[1]
+
+
+# --- grouped messages --------------------------------------------------------
+
+
+def _same_company(now, count):
+    listings = [_distinct_listing(n, now) for n in range(1, count + 1)]
+    for n, listing in enumerate(listings):
+        listing.update(company_name="Acme", title=f"Role {n}")
+    return listings
+
+
+def test_one_bad_listing_inside_a_single_group_drops_only_itself(monkeypatch):
+    now, _, _, state = _setup(monkeypatch, 0, [])
+    listings = _same_company(now, 5)
+    posted = []
+
+    def reject_job_3(dest, auth, embeds):
+        text = json.dumps(embeds)
+        if "job/3" in text:
+            raise _http_error(400)
+        posted.extend(n for n in range(1, 6) if f"job/{n}" in text)
+
+    monkeypatch.setattr("check_internships.post_embeds", reject_job_3)
+    assert _run_gsu(listings, state, now) is False
+    assert sorted(posted) == [1, 2, 4, 5]
+
+
+def test_every_listing_in_a_group_is_marked_seen(monkeypatch):
+    now, _, sent, state = _setup(monkeypatch, 0, [])
+    listings = _same_company(now, 5)
+    assert _run_gsu(listings, state, now) is True
+    assert len(sent) == 1 and len(sent[0]) == 1
+    for listing in listings:
+        assert listing_fingerprints(listing) <= state["destinations"]["gsu"]["seen"]
+
+
+@pytest.mark.parametrize("bad", [{"id": ["x"]}, {"id": {"a": 1}}, {"url": "https://x.co/?q=\ud83d"}])
+def test_one_odd_listing_does_not_stop_the_others(monkeypatch, bad):
+    now = int(time.time())
+    good = _distinct_listing(1, now)
+    state = {"destinations": {"gsu": {"seen": listing_fingerprints(bad)}}}
+    ok, text = _post_all(monkeypatch, [{**_distinct_listing(2, now), **bad}, good], state, now, {})
+    assert ok and "https://example.com/job/1" in text
+
+
+def test_posting_continues_if_matching_breaks(monkeypatch):
+    now = int(time.time())
+
+    def broken(*args):
+        raise RuntimeError()
+
+    monkeypatch.setattr("check_internships.drop_known_jobs", broken)
+    state = {"destinations": {"gsu": {"seen": set()}}}
+    assert "job/1" in _post_all(monkeypatch, [_distinct_listing(1, now)], state, now, {})[1]
+
+
+def test_invalid_copy_does_not_hide_the_valid_one(monkeypatch):
+    now = int(time.time())
+    direct, short, resolved = _pair(now)
+    direct["title"] = " "
+    state = {"destinations": {"gsu": {"seen": listing_fingerprints(direct)}}}
+    assert _post_all(monkeypatch, [direct, short], state, now, resolved)[1]
+
+
+def test_backfill_counts_jobs_not_copies(monkeypatch):
+    now = int(time.time())
+    listings, resolved = [], {}
+    for n in range(1, 41):
+        direct, short, link = _pair(now, n)
+        listings += [direct, short]
+        resolved.update(link)
+    monkeypatch.setitem(BOT, "backfill", 30)
+    text = _post_all(monkeypatch, listings, {"destinations": {}}, now, resolved)[1]
+    assert text.count("Apply here") == 30
+
+
+def test_listing_without_a_web_address_is_rejected():
+    assert validate_listing({**_listing("a"), "url": "www.example.com"}) is not None
+
+
+def test_run_survives_a_crash_while_resolving_links(monkeypatch, tmp_path):
+    import check_internships as ci
+
+    called = []
+    monkeypatch.setattr(ci, "STATE_PATH", str(tmp_path / "posted.json"))
+    monkeypatch.setattr(ci, "fetch_all_sources", lambda sources: ([], []))
+    monkeypatch.setattr(ci, "resolve_short_links", lambda listings: 1 / 0)
+    monkeypatch.setattr(ci, "process_destination", lambda name, *a, **k: called.append(name) or True)
+    with pytest.raises(SystemExit) as result:
+        ci.main()
+    assert result.value.code == 0 and called == ["gsu", "icna", "hub"]
