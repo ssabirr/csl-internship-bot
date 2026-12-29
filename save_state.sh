@@ -9,13 +9,18 @@ git config user.name "github-actions[bot]"
 git config user.email "github-actions[bot]@users.noreply.github.com"
 
 # Clean up after an earlier save that was killed partway, keeping the newest
-# posted.json. The lock is only ever stale on a runner, where nothing else
+# posted.json. Locks are only ever stale on a runner, where nothing else
 # uses this checkout.
-if [ "${GITHUB_ACTIONS:-}" = "true" ]; then rm -f "$(git rev-parse --git-path index.lock)"; fi
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+  rm -f .git/index.lock .git/HEAD.lock .git/refs/heads/*.lock
+fi
 if [ -d "$(git rev-parse --git-path rebase-merge)" ] || [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
+  # Mid-rebase, an untouched posted.json is the remote's older copy; ours is
+  # safe in our commit. Only a file written since then is newer than that.
+  changed=1; git diff --quiet HEAD -- posted.json && changed=0
   latest=$(mktemp) && cp posted.json "$latest" || fail "could not back it up"
   git rebase --abort || git rebase --quit || fail "stuck in a rebase"
-  cp "$latest" posted.json || fail "could not restore it"
+  [ "$changed" = 0 ] || cp "$latest" posted.json || fail "could not restore it"
 fi
 
 git add posted.json || fail "git add"
