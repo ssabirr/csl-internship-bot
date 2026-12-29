@@ -1,3 +1,4 @@
+import json
 import time
 
 import pytest
@@ -7,13 +8,16 @@ from check_internships import (
     DESCRIPTION_MAX_LEN,
     MAX_LISTING_AGE_SECONDS,
     TITLE_MAX_LEN,
-    bootstrap_posted_ids,
-    bootstrap_posted_keys,
+    bootstrap_seen,
     chunked,
     dedup_key,
     escape_markdown,
     find_new_listings,
+    fingerprint,
+    forget_absent,
     format_embed,
+    listing_fingerprints,
+    post_with_retry,
     _resolve_auth,
     load_state,
     process_destination,
@@ -21,6 +25,14 @@ from check_internships import (
     truncate,
     validate_listing,
 )
+
+
+@pytest.fixture(autouse=True)
+def sleeps(monkeypatch):
+    """No test really sleeps; tests can inspect what would have been slept."""
+    recorded = []
+    monkeypatch.setattr("check_internships.time.sleep", recorded.append)
+    return recorded
 
 
 def _listing(id_, active=True, date_posted=None):
@@ -43,7 +55,7 @@ def test_no_listings_returns_empty():
 
 def test_all_already_posted_returns_empty():
     listings = [_listing("a"), _listing("b")]
-    assert find_new_listings(listings, ["a", "b"]) == []
+    assert find_new_listings(listings, {fingerprint("a"), fingerprint("b")}) == []
 
 
 def test_inactive_listings_excluded():
@@ -75,7 +87,7 @@ def test_mix_of_posted_inactive_and_new():
         _listing("inactive", active=False, date_posted=60),
         _listing("new-one", date_posted=70),
     ]
-    result = find_new_listings(listings, ["already-posted"], now=1000)
+    result = find_new_listings(listings, {fingerprint("already-posted")}, now=1000)
     assert [l["id"] for l in result] == ["new-one"]
 
 
@@ -113,11 +125,11 @@ def test_bootstrap_returns_only_active_ids():
         _listing("b", active=False),
         _listing("c", active=True),
     ]
-    assert set(bootstrap_posted_ids(listings)) == {"a", "c"}
+    assert bootstrap_seen(listings) == listing_fingerprints(listings[0]) | listing_fingerprints(listings[2])
 
 
 def test_bootstrap_empty_source_returns_empty():
-    assert bootstrap_posted_ids([]) == []
+    assert bootstrap_seen([]) == set()
 
 
 def test_format_embed_contains_key_fields():
@@ -164,7 +176,8 @@ def test_bootstrap_excludes_is_visible_false():
     b["is_visible"] = False
     c = _listing("c")
     c["is_visible"] = True
-    assert set(bootstrap_posted_ids([a, b, c])) == {"a", "c"}
+    assert fingerprint("b") not in bootstrap_seen([a, b, c])
+    assert {fingerprint("a"), fingerprint("c")} <= bootstrap_seen([a, b, c])
 
 
 # --- cross-source dedup ----------------------------------------------------
@@ -192,76 +205,133 @@ def test_dedup_key_differs_for_different_jobs():
 def test_find_new_listings_excludes_by_posted_key_even_with_new_id():
     listing = _listing("brand-new-id")
     key = dedup_key(listing)
-    assert find_new_listings([listing], [], [key]) == []
+    assert find_new_listings([listing], {fingerprint(key)}) == []
 
 
-def test_find_new_listings_posted_keys_defaults_to_empty():
-    listing = _listing("a")
-    assert [l["id"] for l in find_new_listings([listing], [])] == ["a"]
-
-
-def test_bootstrap_posted_keys_returns_keys_for_active_visible_listings():
-    a = _listing("a")
-    b = _listing("b", active=False)
-    keys = bootstrap_posted_keys([a, b])
-    assert keys == [dedup_key(a)]
-
-
-def test_bootstrap_posted_keys_dedupes_identical_jobs_across_sources():
-    a = _listing("a")
-    b = _listing("b")  # same company/title/url as "a", different id
-    assert bootstrap_posted_keys([a, b]) == [dedup_key(a)]
-
-
-# --- state load/save (legacy migration) -------------------------------------
+# --- state load/save (migration from older formats) --------------------------
 
 
 def test_load_state_returns_none_when_missing(tmp_path):
     assert load_state(str(tmp_path / "missing.json")) is None
 
 
-def test_load_state_migrates_legacy_flat_id_list(tmp_path):
+@pytest.mark.parametrize(
+    "old, name, values",
+    [
+        (["a", "b"], "gsu", ["a", "b"]),
+        ({"ids": ["a"], "keys": ["k1"]}, "gsu", ["a", "k1"]),
+        ({"destinations": {"icna": {"ids": ["a"], "keys": ["k1"]}}}, "icna", ["a", "k1"]),
+    ],
+)
+def test_load_state_migrates_older_formats(tmp_path, old, name, values):
     path = tmp_path / "posted.json"
-    path.write_text('["a", "b", "c"]', encoding="utf-8")
-    state = load_state(str(path))
-    assert state == {"destinations": {"gsu": {"ids": ["a", "b", "c"], "keys": []}}}
-
-
-def test_load_state_migrates_legacy_ids_keys_dict(tmp_path):
-    path = tmp_path / "posted.json"
-    path.write_text('{"ids": ["a"], "keys": ["k1"]}', encoding="utf-8")
-    state = load_state(str(path))
-    assert state == {"destinations": {"gsu": {"ids": ["a"], "keys": ["k1"]}}}
-
-
-def test_load_state_reads_destinations_format_as_is(tmp_path):
-    path = tmp_path / "posted.json"
-    path.write_text(
-        '{"destinations": {"gsu": {"ids": ["a"], "keys": []}}}',
-        encoding="utf-8",
-    )
-    state = load_state(str(path))
-    assert state == {"destinations": {"gsu": {"ids": ["a"], "keys": []}}}
+    path.write_text(json.dumps(old), encoding="utf-8")
+    expected = {"seen": {fingerprint(v) for v in values}, "absent": {}}
+    assert load_state(str(path)) == {"destinations": {name: expected}}
 
 
 def test_save_then_load_round_trips_multiple_destinations(tmp_path):
     path = str(tmp_path / "posted.json")
     state = {
         "destinations": {
-            "gsu": {"ids": ["b", "a"], "keys": ["k2", "k1"]},
-            "icna": {"ids": [], "keys": []},
+            "gsu": {"seen": {"f2", "f1"}, "absent": {"f1": 20000}},
+            "icna": {"seen": set(), "absent": {}},
         }
     }
     save_state(path, state)
-    assert load_state(path) == {
-        "destinations": {
-            "gsu": {"ids": ["a", "b"], "keys": ["k1", "k2"]},
-            "icna": {"ids": [], "keys": []},
-        }
-    }
+    assert load_state(path) == state
+    assert [p.name for p in tmp_path.iterdir()] == ["posted.json"]
 
 
-# --- validation -----------------------------------------------------------
+# --- forgetting listings gone from every source ------------------------------
+
+
+def test_forget_absent_waits_30_days_and_keeps_closed_listings():
+    closed = _listing("closed", active=False)
+    dest = {"seen": {fingerprint("gone")} | listing_fingerprints(closed), "absent": {}}
+    assert forget_absent(dest, [closed], today=100) == 0
+    assert dest["absent"] == {fingerprint("gone"): 100}
+    assert forget_absent(dest, [closed], today=129) == 0
+    assert forget_absent(dest, [closed], today=130) == 1
+    assert dest == {"seen": listing_fingerprints(closed), "absent": {}}
+
+
+def test_forget_absent_restarts_the_clock_if_a_listing_returns():
+    listing = _listing("a")
+    dest = {"seen": listing_fingerprints(listing), "absent": {}}
+    forget_absent(dest, [], today=100)
+    forget_absent(dest, [listing], today=120)
+    assert dest["absent"] == {}
+    assert forget_absent(dest, [], today=140) == 0
+    assert dest["seen"] == listing_fingerprints(listing)
+
+
+# --- rate limiting -----------------------------------------------------------
+
+
+def _http_error(status, retry_after=None):
+    response = requests.Response()
+    response.status_code = status
+    if retry_after is not None:
+        response.headers["Retry-After"] = str(retry_after)
+    return requests.HTTPError(response=response)
+
+
+def _post_failing_with(monkeypatch, errors):
+    """Fake post_embeds that raises each queued error, then succeeds."""
+    sent = []
+
+    def fake(destination, auth, embeds):
+        if errors:
+            raise errors.pop(0)
+        sent.append(embeds)
+
+    monkeypatch.setattr("check_internships.post_embeds", fake)
+    return sent
+
+
+def test_429_waits_five_minutes_then_retries_same_batch(monkeypatch, sleeps):
+    sent = _post_failing_with(monkeypatch, [_http_error(429, 2)])
+    assert post_with_retry("gsu", {}, "t", ["batch"], 3) == 2
+    assert sleeps == [300]
+    assert sent == [["batch"]]
+
+
+def test_429_waits_longer_when_discord_asks_for_longer(monkeypatch, sleeps):
+    _post_failing_with(monkeypatch, [_http_error(429, 320)])
+    post_with_retry("gsu", {}, "t", ["batch"], 3)
+    assert sleeps == [320]
+
+
+@pytest.mark.parametrize(
+    "errors, waits",
+    [
+        ([_http_error(429) for _ in range(9)], [300, 300, 300]),
+        ([_http_error(429, 3600)], []),
+        ([_http_error(500)], []),
+        ([requests.ConnectionError()], []),
+    ],
+)
+def test_gives_up_after_three_waits_a_long_ban_or_other_errors(monkeypatch, sleeps, errors, waits):
+    sent = _post_failing_with(monkeypatch, errors)
+    with pytest.raises(requests.RequestException):
+        post_with_retry("gsu", {}, "t", ["batch"], 3)
+    assert sleeps == waits
+    assert sent == []
+
+
+def test_rate_limited_run_succeeds_and_posts_each_listing_once(monkeypatch, sleeps):
+    now = int(time.time())
+    listings = [_distinct_listing(n, now) for n in range(1, 26)]
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "fake")
+    sent = _post_failing_with(monkeypatch, [_http_error(429, 1)])
+    state = {"destinations": {"gsu": {"seen": set(), "absent": {}}}}
+    destination = {"name": "gsu", "type": "bot", "channel_id": "1"}
+
+    assert process_destination("gsu", destination, listings, state, lambda: None, now=now) is True
+    urls = [e["url"] for batch in sent for e in batch]
+    assert len(urls) == len(set(urls)) == 25
+    assert sleeps == [300, 1.5, 1.5]
 
 
 def test_validate_accepts_complete_listing():
@@ -522,7 +592,7 @@ def test_process_destination_bootstraps_when_sources_complete(monkeypatch):
     )
 
     assert ok is True
-    assert state["destinations"]["icna"]["ids"] == ["a"]
+    assert state["destinations"]["icna"]["seen"] == listing_fingerprints(listing)
     assert len(calls) == 1
 
 
